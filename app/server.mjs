@@ -856,7 +856,7 @@ route('GET', '/api/net/info', async ({ req }) => {
     },
     certCmd: `openssl req -x509 -newkey rsa:2048 -nodes -keyout tls/key.pem -out tls/cert.pem -days 825 -subj "/CN=local-ai" -addext "subjectAltName=IP:${addresses[0]?.address || '192.168.1.10'}"`,
   };
-});
+}, { admin: true });
 
 route('POST', '/api/net/test', async (ctx) => {
   requireAdmin(ctx);
