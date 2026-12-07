@@ -1,0 +1,16 @@
+# dépendances / build
+node_modules/
+dist/
+*.local
+.DS_Store
+
+# secrets et configuration personnelle
+.env
+.env.local
+.env.*.local
+
+# données locales (conversations, bibliothèque, audit) — ne JAMAIS versionner
+data/
+*.db
+*.db-wal
+*.db-shm
