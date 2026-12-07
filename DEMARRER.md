@@ -2,6 +2,47 @@
 
 > Si tu ne lis qu'une page, lis celle-ci. Aucun mot compliqué.
 
+
+---
+
+## 0. Où je télécharge l'appli ? (la question piège)
+
+**Ce n'est pas un fichier `.dmg` comme WhatsApp ou Chrome.** C'est un dossier de code.
+Mais il est déjà prêt : il y a un **fichier ZIP** à télécharger.
+
+### Le plus simple sur Mac
+
+| Étape | Ce que tu fais |
+|---|---|
+| 1️⃣ | Télécharge **`local-ai-management.zip`** (bouton de téléchargement du dépôt, ou l'archive fournie) |
+| 2️⃣ | **Dézippe-le** (double-clic) → un dossier `local-ai-management` apparaît dans Téléchargements |
+| 3️⃣ | Glisse ce dossier dans **Documents** (pour ne pas le perdre) |
+| 4️⃣ | **Double-clique sur `install-mac.command`** dans ce dossier |
+| 5️⃣ | Si macOS dit *« impossible d'ouvrir, développeur non identifié »* : **clic droit** sur le fichier → **Ouvrir** → **Ouvrir** |
+| 6️⃣ | Le Terminal s'ouvre et fait tout : il vérifie Node, Ollama, télécharge le modèle, installe, compile, et ouvre ton navigateur |
+
+> Le script s'occupe de tout. Il te dit en rouge si quelque chose manque (Node ou Ollama) et
+> ouvre la page de téléchargement correspondante.
+
+### Si tu préfères la ligne de commande
+
+```bash
+cd ~/Documents
+git clone https://github.com/firasletaif-ctrl/local-ai-management.git
+cd local-ai-management/app
+npm install
+npm run dev
+```
+
+### Et si je n'ai pas Node ni Ollama ?
+
+Le script le détecte et te le dira. Installe-les d'abord :
+
+- **Node** → [nodejs.org](https://nodejs.org) (gros bouton vert **LTS**)
+- **Ollama** → [ollama.com/download](https://ollama.com/download) → glisse dans Applications → lance-le
+
+Puis **relance `install-mac.command`**. C'est tout.
+
 ---
 
 ## 1. C'est quoi, ce truc ?

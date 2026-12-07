@@ -1,6 +1,9 @@
 # Local AI Management — ton IA privée sur ton Mac
 
 > 😵‍💫 **Perdu ? Commence par [DÉMARRER.md](DEMARRER.md)** — une page, sans jargon, en 11 points.
+>
+> ⬇️ **Tu veux juste le fichier à télécharger ?** `local-ai-management.zip` (à la racine du dépôt) :
+> dézippe-le, puis double-clique sur **`install-mac.command`**. Tout est automatique.
 
 Système complet pour piloter tes modèles Ollama depuis une interface web, **sans qu'aucune donnée ne sorte de ta machine**.
 

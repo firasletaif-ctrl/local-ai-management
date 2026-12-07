@@ -133,6 +133,14 @@ Tape `/bye` pour sortir. Si le modèle répond ici, tout le reste fonctionnera.
 
 ## Étape 4 · Récupérer le projet
 
+### Le plus rapide : double-clic
+
+Télécharge **`local-ai-management.zip`**, dézippe-le, puis double-clique sur **`install-mac.command`** :
+le script vérifie Node et Ollama, télécharge le modèle, installe, compile et ouvre ton navigateur.
+Tu peux sauter les étapes 5 à 7 et aller directement à l'étape 6 (créer ton compte).
+
+### À la main (si tu veux tout faire toi-même)
+
 ```bash
 cd ~/Documents          # ou n'importe où ; évite un dossier synchronisé iCloud/Drive
 git clone <URL-DE-TON-DÉPÔT> local-ai-management
