@@ -16,24 +16,53 @@ const BASE = process.env.BASE || 'http://127.0.0.1:8787';
 const DATA = process.env.DATA_DIR || join(HERE, '..', 'data');
 
 let token = process.env.APP_TOKEN || '';
+let adminCookie = '';
 if (!token && existsSync(join(DATA, 'lia.db'))) {
   const db = new DatabaseSync(join(DATA, 'lia.db'));
   token = db.prepare(`SELECT value FROM settings WHERE key='app_token'`).get()?.value || '';
 }
-if (!token) {
-  console.error('Aucun jeton trouvé. Lance la passerelle ou passe APP_TOKEN=...');
+// Sans jeton, on peut se connecter comme administrateur si les identifiants sont fournis.
+const ADMIN_USER = process.env.ADMIN_USER || '';
+const ADMIN_PASS = process.env.ADMIN_PASS || '';
+if (!token && !(ADMIN_USER && ADMIN_PASS)) {
+  console.error('Fournis APP_TOKEN=... (npm run token) ou ADMIN_USER/ADMIN_PASS pour tester en session admin.');
   process.exit(1);
 }
+
+import { randomBytes } from 'node:crypto';
 
 let failures = 0;
 const check = (name, ok, detail = '') => {
   console.log(`${ok ? '  ✅' : '  ❌'} ${name}${detail ? ` — ${detail}` : ''}`);
   if (!ok) failures++;
 };
-const H = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+const H = { 'Content-Type': 'application/json' };
+
+/** En-têtes d'administration : session admin si fournie, sinon jeton technique. */
+function applyHeaders() {
+  if (adminCookie) H.Cookie = adminCookie;
+  else if (token) H.Authorization = `Bearer ${token}`;
+}
+
+async function loginAdmin() {
+  if (!ADMIN_USER) return;
+  const r = await fetch(`${BASE}/api/auth/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: ADMIN_USER, password: ADMIN_PASS }),
+  });
+  if (!r.ok) {
+    console.error('Connexion administrateur refusée. Vérifie ADMIN_USER/ADMIN_PASS.');
+    process.exit(1);
+  }
+  adminCookie = (r.headers.get('set-cookie') || '').split(';')[0];
+  console.log(`  (session admin : ${ADMIN_USER})\n`);
+}
 
 async function main() {
   console.log(`\nTest de fumée sur ${BASE}\n`);
+
+  await loginAdmin();
+  applyHeaders();
 
   // 1. santé
   const health = await (await fetch(`${BASE}/api/health`)).json();
@@ -49,9 +78,62 @@ async function main() {
   const badToken = await fetch(`${BASE}/api/models`, { headers: { Authorization: 'Bearer faux' } });
   check('refus avec mauvais jeton', badToken.status === 401, `HTTP ${badToken.status}`);
 
+  // 2 bis. authentification par session (comptes)
+  const state = await (await fetch(`${BASE}/api/auth/state`)).json();
+  check('état d’installation lisible', typeof state.needsSetup === 'boolean');
+
+  if (state.needsSetup) {
+    console.log('  ⏭  comptes : installation pas encore faite (ouvre l’interface et crée le compte admin)');
+  } else {
+    const name = `smoke_${randomBytes(3).toString('hex')}`;
+    const pass = `Smoke-${randomBytes(6).toString('hex')}`;
+    const created = await fetch(`${BASE}/api/users`, {
+      method: 'POST', headers: H, body: JSON.stringify({ username: name, password: pass, role: 'user' }),
+    });
+    check('création de compte', created.status === 200, `HTTP ${created.status}`);
+
+    if (created.ok) {
+      const login = await fetch(`${BASE}/api/auth/login`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: name, password: pass }),
+      });
+      const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+      check('connexion par session', login.ok && cookie.includes('lia_session'), cookie ? 'cookie HttpOnly posé' : '');
+      check('cookie HttpOnly', /HttpOnly/i.test(login.headers.get('set-cookie') || ''));
+
+      const asUser = await fetch(`${BASE}/api/users`, { headers: { Cookie: cookie } });
+      check('un utilisateur simple ne gère pas les comptes', asUser.status === 403, `HTTP ${asUser.status}`);
+
+      const who = await (await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: cookie } })).json();
+      check('identité de la session', who.user?.username === name);
+
+      const wrong = await fetch(`${BASE}/api/auth/login`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: name, password: 'mauvais-mot-de-passe' }),
+      });
+      check('mot de passe erroné refusé', wrong.status === 401, `HTTP ${wrong.status}`);
+
+      // nettoyage
+      const list = await (await fetch(`${BASE}/api/users`, { headers: H })).json();
+      const id = list.users.find((u) => u.username === name)?.id;
+      if (id) await fetch(`${BASE}/api/users/${id}`, { method: 'DELETE', headers: H });
+    }
+  }
+
+  // 2 ter. configuration réseau
+  const net = await (await fetch(`${BASE}/api/net/info`, { headers: H })).json();
+  check('info réseau accessible à l’admin', Boolean(net.host) && typeof net.port === 'number');
+  const probe = await (await fetch(`${BASE}/api/net/test`, {
+    method: 'POST', headers: H, body: JSON.stringify({ url: net.ollamaUrl }),
+  })).json();
+  check('test de joignabilité du moteur', probe.ok === true, `${probe.ms} ms, ${probe.models} modèle(s)`);
+
   // 3. CORS
   const cors = await fetch(`${BASE}/api/health`, { headers: { Origin: 'https://exemple-malveillant.tld' } });
   check('pas de CORS pour une origine externe', !cors.headers.get('access-control-allow-origin'));
+  const headers = await fetch(`${BASE}/api/health`);
+  check('en-têtes de durcissement', headers.headers.get('x-content-type-options') === 'nosniff'
+    && headers.headers.get('x-frame-options') === 'SAMEORIGIN');
 
   // 4. modèles
   const models = await (await fetch(`${BASE}/api/models`, { headers: H })).json();

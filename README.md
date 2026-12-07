@@ -2,8 +2,9 @@
 
 Système complet pour piloter tes modèles Ollama depuis une interface web, **sans qu'aucune donnée ne sorte de ta machine**.
 
-> **État actuel** : MVP fonctionnel dans `app/`. Le chat en streaming, les profils, la bibliothèque
-> documentaire, le journal d'audit, le masquage de secrets et la protection par jeton sont testés.
+> **État actuel** : fonctionnel et testé dans `app/`. Chat en streaming, profils, bibliothèque
+> documentaire, audit, masquage de secrets, **comptes multi-utilisateurs avec quotas**, sessions,
+> HTTPS et diagnostic réseau. `npm run smoke` exécute 27 vérifications.
 > L'aperçu en ligne tourne avec un **moteur simulé** (`scripts/mock-ollama.mjs`) car aucun modèle
 > n'est installé dans ce bac à sable ; chez toi, `ollama serve` suffit.
 
@@ -19,14 +20,17 @@ et n'importe quel site ouvert dans ton navigateur peut interroger ton modèle.
 ```
 Navigateur (React)  ──/api/chat, SSE──►  Passerelle Node (:8787)  ──►  Ollama (:11434)  ──►  modèle
                                               │
-                                              ├── vérifie le jeton
+                                              ├── vérifie la session / le jeton
                                               ├── masque emails / clés / IBAN
                                               ├── injecte les extraits de ta bibliothèque
                                               └── journalise (métadonnées, jamais le prompt)
-                     SQLite : conversations · profils · documents · audit
+                     SQLite : comptes · sessions · quotas · conversations · documents · audit
 ```
 
 C'est exactement ce que fait ce dépôt. Détails et alternatives : **[PROPOSITIONS.md](PROPOSITIONS.md)**.
+
+**Deux PC ?** Ollama sur la machine GPU, interface depuis l'autre poste du réseau :
+suis **[SERVEUR.md](SERVEUR.md)** (comptes, HTTPS, pare-feu, systemd, Tailscale, dépannage).
 
 | Solution | Pour qui | Effort |
 |---|---|---|
@@ -93,7 +97,40 @@ npm run smoke
 
 ---
 
-## 3. Ce que le système sait faire
+## 3. Accès réseau (deux PC)
+
+| | Où tourne la console | Configuration |
+|---|---|---|
+| **A** (recommandé) | sur le PC qui a le GPU | `HOST=0.0.0.0 OLLAMA_URL=http://127.0.0.1:11434` |
+| **B** | sur l'autre PC | `HOST=0.0.0.0 OLLAMA_URL=http://IP_DU_GPU:11434` |
+
+Dans les deux cas, Ollama doit écouter au-delà de la boucle locale :
+
+```bash
+# Linux (service)
+sudo systemctl edit ollama
+#   [Service]
+#   Environment="OLLAMA_HOST=0.0.0.0:11434"
+sudo systemctl restart ollama
+```
+
+Puis, depuis l'autre PC : `http://IP_DU_SERVEUR:8787`.
+
+- **Comptes multiples** : chaque personne a un compte (rôles admin/utilisateur), des quotas
+  d'appels et de caractères par jour, et ses sessions révocables.
+- **HTTPS** : `node scripts/gen-cert.mjs <ip>` génère un certificat auto-signé couvrant l'IP du LAN.
+- **Démarrage auto** : `sudo node scripts/install-service.mjs` (systemd) ; launchd/Windows dans SERVEUR.md.
+- **Diagnostic intégré** : onglet « Réseau & déploiement » avec test de joignabilité du moteur.
+
+⚠ Ollama n'a pas d'authentification : ne l'expose jamais sur Internet, limite le port au LAN et
+passe par **Tailscale** pour l'accès à distance.
+
+## 4. Ce que le système sait faire
+
+### Comptes, rôles et quotas
+Un compte par personne, rôle **admin** ou **utilisateur**, quotas journaliers (appels et caractères),
+sessions révocables, changement de mot de passe. L'audit indique qui a appelé quoi.
+Le premier compte admin ne peut être créé que depuis la machine serveur.
 
 ### Console de chat (streaming)
 Réponses mot à mot (NDJSON ou SSE), arrêt en cours de génération, historique SQLite, statistiques
@@ -124,6 +161,11 @@ L'onglet « Bibliothèque » permet de voir exactement ce que le modèle recevra
 Chaque appel : route, modèle, volume du prompt, volume de la réponse, durée, IP source, succès/refus.
 **Le contenu du prompt n'est jamais journalisé** — sinon l'audit deviendrait une fuite.
 
+### Diagnostic réseau
+Onglet « Réseau & déploiement » : adresses d'accès calculées depuis les interfaces réelles,
+recette de déploiement, commandes de pare-feu pour chaque OS, et un **test de joignabilité**
+du moteur qui distingue « délai dépassé » (pare-feu/IP) de « hôte introuvable » (DNS).
+
 ### Confidentialité active
 - Masquage par défaut avant envoi au modèle : **emails**, **clés d'API** (`sk-`, `ghp-`, `xoxb-`…), **IBAN/cartes**.
   Personnalisable via `MASK_PATTERNS`, désactivable (`none`).
@@ -134,13 +176,17 @@ Chaque appel : route, modèle, volume du prompt, volume de la réponse, durée, 
 
 ---
 
-## 4. Configuration
+## 5. Configuration
 
 Copie `app/.env.example` en `app/.env.local` :
 
 | Variable | Défaut | Rôle |
 |---|---|---|
-| `HOST` | `127.0.0.1` | `0.0.0.0` seulement si tu veux le LAN (garde le jeton !) |
+| `HOST` | `127.0.0.1` | `0.0.0.0` pour l'accès depuis un autre PC |
+| `TLS_CERT` / `TLS_KEY` | — | active HTTPS (voir `scripts/gen-cert.mjs`) |
+| `LAN_ONLY` | `1` | CORS et cookies limités aux adresses privées |
+| `SESSION_DAYS` | `14` | durée d'une session |
+| `TRUST_PROXY` | `0` | `1` derrière un reverse-proxy (lit `X-Forwarded-For`) |
 | `PORT` | `8787` | port de la passerelle |
 | `APP_TOKEN` | généré en base | jeton exigé sur `/api/*` |
 | `ALLOWED_ORIGINS` | localhost | origines autorisées par CORS |
@@ -152,7 +198,7 @@ Copie `app/.env.example` en `app/.env.local` :
 
 ---
 
-## 5. Structure
+## 6. Structure
 
 ```
 app/
@@ -166,12 +212,15 @@ app/
 └── data/lia.db             # base locale (ignorée par Git)
 ```
 
-Schéma SQLite : `conversations`, `messages`, `profiles`, `library`, `library_chunks`, `audits`,
-`model_meta`, `settings`.
+Schéma SQLite : `users`, `sessions`, `quotas`, `conversations`, `messages`, `profiles`,
+`library`, `library_chunks`, `audits`, `model_meta`, `settings`.
+
+Les mots de passe sont hachés en **scrypt** (N=16384, sel aléatoire) ; les sessions sont des jetons
+aléatoires en cookie `HttpOnly` + `SameSite=Lax` (et `Secure` en HTTPS).
 
 ---
 
-## 6. Durcissement, si tu ouvres au-delà de ta machine
+## 7. Durcissement, si tu ouvres au-delà de ta machine
 
 1. **Jamais** d'exposition publique directe. Passe par **Tailscale** ou un tunnel WireGuard.
 2. Jeton long et aléatoire (`openssl rand -base64 32`), renouvelé si partagé.
@@ -179,7 +228,7 @@ Schéma SQLite : `conversations`, `messages`, `profiles`, `library`, `library_ch
 4. Sauvegarde de `data/lia.db` à froid (copie + `.db-wal`).
 5. Chiffrement au repos : disque entier (LUKS/FileVault) ou SQLCipher.
 
-## 7. Suite logique
+## 8. Suite logique
 
 - Embeddings locaux (`ollama pull nomic-embed-text`) pour une recherche sémantique hybride.
 - Extraction PDF/DOCX hors-ligne (pdfjs en local, ou `pdftotext`).

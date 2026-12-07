@@ -164,3 +164,13 @@ tr:hover td { background: #16181d; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .blink::after { content: '▍'; color: var(--accent); animation: blink 1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
+
+/* ---------- écran de connexion ---------- */
+.auth-screen {
+  min-height: 100vh; display: grid; place-items: center; padding: 24px;
+  background: radial-gradient(900px 500px at 20% 0%, #1e1c17 0%, var(--bg) 60%) fixed, var(--bg);
+}
+.auth-card {
+  width: min(430px, 100%); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 16px; padding: 24px; box-shadow: 0 30px 80px -40px #000;
+}

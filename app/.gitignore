@@ -14,3 +14,6 @@ data/
 *.db
 *.db-wal
 *.db-shm
+
+# TLS (créés par scripts/gen-cert.mjs — clés privées, jamais versionnées)
+tls/

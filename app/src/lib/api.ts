@@ -17,6 +17,8 @@ export class ApiError extends Error {
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(path, {
     ...init,
+    // La session est un cookie HttpOnly : indispensable pour l'accès depuis un autre PC.
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}),
@@ -31,8 +33,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     body = { error: raw };
   }
   if (!res.ok) {
-    const b = body as { error?: string; hint?: string };
-    throw new ApiError(b?.error ?? `Erreur ${res.status}`, res.status, b?.hint);
+    const b = body as { error?: string; hint?: string; needsSetup?: boolean };
+    const err = new ApiError(b?.error ?? `Erreur ${res.status}`, res.status, b?.hint);
+    (err as ApiError & { needsSetup?: boolean }).needsSetup = b?.needsSetup;
+    throw err;
   }
   return body as T;
 }
@@ -49,7 +53,10 @@ export const api = {
 export type Health = {
   ok: boolean;
   localOnly: boolean;
-  gateway: { port: number; host: string; auth: boolean; audit: boolean; maskRules: number };
+  gateway: {
+    port: number; host: string; auth: boolean; audit: boolean; maskRules: number;
+    users: number; needsSetup: boolean; https: boolean; lanOnly: boolean; trustProxy: boolean;
+  };
   ollama: { url: string; reachable: boolean; version: string | null; error: string | null; latencyMs: number };
   storage: { dbFile: string; sizeBytes: number };
 };
@@ -110,6 +117,8 @@ export type AuditEntry = {
   ip: string | null;
   ok: number;
   note: string | null;
+  user_id: string | null;
+  username: string | null;
 };
 
 export type Citation = { n: number; doc: string; ord: number; score: number };
@@ -132,6 +141,7 @@ type StreamArgs = {
 export async function streamChat(a: StreamArgs): Promise<void> {
   const res = await fetch('/api/chat', {
     method: 'POST',
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}),
@@ -184,3 +194,71 @@ export const fmtBytes = (n: number) => {
 
 export const fmtDate = (iso: string | null) =>
   iso ? new Date(iso).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—';
+
+/* ------------------------------------------------------- sessions & réseau */
+export type AuthUser = { id: string; username: string; role: 'admin' | 'user' };
+
+export type AuthState = {
+  needsSetup: boolean;
+  setupLocalOnly: boolean;
+  clients: boolean;
+  user: AuthUser | null;
+  mode: 'session' | 'token' | 'local';
+  tokenMode: boolean;
+};
+
+export type Quota = {
+  maxCalls: number; maxChars: number; calls: number; chars: number;
+  callsLeft: number; charsLeft: number; exceeded: boolean;
+};
+
+export type ManagedUser = AuthUser & {
+  created_at: string;
+  last_seen: string | null;
+  quota: Quota;
+  sessions: number;
+};
+
+export type SessionRow = {
+  id: string; ip: string | null; user_agent: string | null;
+  created_at: string; expires_at: string; username: string;
+};
+
+export type NetInfo = {
+  host: string; port: number; https: boolean; lanOnly: boolean;
+  ollamaUrl: string; dataDir: string; node: string; platform: string;
+  addresses: { iface: string; address: string }[];
+  urls: string[];
+  firewall: { linux: string; macos: string; windows: string };
+  certCmd: string;
+};
+
+export type NetTest = {
+  ok: boolean; status: number; ms: number; models: number; sample: string[]; note: string; keyed: boolean;
+};
+
+export const auth = {
+  state: () => api.get<AuthState>('/api/auth/state'),
+  setup: (username: string, password: string) =>
+    api.post<{ user: AuthUser }>('/api/auth/setup', { username, password }),
+  login: (username: string, password: string) =>
+    api.post<{ user: AuthUser }>('/api/auth/login', { username, password }),
+  logout: () => api.post<{ ok: boolean }>('/api/auth/logout'),
+  me: () => api.get<{ user: AuthUser; quota: Quota }>('/api/auth/me'),
+  changePassword: (current: string, next: string) =>
+    api.post<{ ok: boolean }>('/api/auth/password', { current, next }),
+};
+
+export const users = {
+  list: () => api.get<{ users: ManagedUser[]; sessions: SessionRow[]; me: string | null }>('/api/users'),
+  create: (username: string, password: string, role: 'admin' | 'user') =>
+    api.post<ManagedUser>('/api/users', { username, password, role }),
+  update: (id: string, patch: Record<string, unknown>) => api.patch<ManagedUser>(`/api/users/${id}`, patch),
+  remove: (id: string) => api.del<{ ok: boolean }>(`/api/users/${id}`),
+  killSession: (id: string) => api.del<{ ok: boolean }>(`/api/sessions/${id}`),
+};
+
+export const network = {
+  info: () => api.get<NetInfo>('/api/net/info'),
+  test: (url: string) => api.post<NetTest>('/api/net/test', { url }),
+};

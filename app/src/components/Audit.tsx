@@ -89,12 +89,13 @@ export default function Audit() {
         ) : (
           <table>
             <thead>
-              <tr><th>Horodatage</th><th>Route</th><th>Modèle</th><th>Prompt</th><th>Réponse</th><th>Durée</th><th>Source</th><th>État</th></tr>
+              <tr><th>Horodatage</th><th>Compte</th><th>Route</th><th>Modèle</th><th>Prompt</th><th>Réponse</th><th>Durée</th><th>Source</th><th>État</th></tr>
             </thead>
             <tbody>
               {entries.map((e) => (
                 <tr key={e.id}>
                   <td className="hint" style={{ whiteSpace: 'nowrap' }}>{fmtDate(e.at)}</td>
+                  <td>{e.username ? <b style={{ fontWeight: 500 }}>{e.username}</b> : <span className="hint">—</span>}</td>
                   <td className="mono">{e.route}</td>
                   <td>{e.model ?? '—'}</td>
                   <td className="hint">{e.prompt_chars.toLocaleString('fr-FR')}</td>

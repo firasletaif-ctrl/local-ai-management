@@ -1,20 +1,25 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, fmtBytes, getToken, setToken, type Health, type Model } from './lib/api';
+import { api, auth, fmtBytes, type AuthState, type Health, type Model, type Quota } from './lib/api';
 import Chat from './components/Chat';
 import Models from './components/Models';
 import Library from './components/Library';
 import Audit from './components/Audit';
 import Security from './components/Security';
 import Architecture from './components/Architecture';
+import Login from './components/Login';
+import Users from './components/Users';
+import Network from './components/Network';
 
-type Tab = 'chat' | 'models' | 'library' | 'audit' | 'security' | 'architecture';
+type Tab = 'chat' | 'models' | 'library' | 'audit' | 'security' | 'users' | 'network' | 'architecture';
 
-const TABS: { id: Tab; label: string; ico: string }[] = [
+const TABS: { id: Tab; label: string; ico: string; admin?: boolean }[] = [
   { id: 'chat', label: 'Console', ico: '◈' },
   { id: 'models', label: 'Modèles', ico: '▤' },
   { id: 'library', label: 'Bibliothèque', ico: '❏' },
-  { id: 'audit', label: 'Journal d’audit', ico: '◎' },
-  { id: 'security', label: 'Sécurité & données', ico: '⛨' },
+  { id: 'audit', label: 'Journal d’audit', ico: '◎', admin: true },
+  { id: 'users', label: 'Utilisateurs', ico: '⚇', admin: true },
+  { id: 'security', label: 'Sécurité & données', ico: '⛨', admin: true },
+  { id: 'network', label: 'Réseau & déploiement', ico: '⇄', admin: true },
   { id: 'architecture', label: 'Architecture', ico: '⌗' },
 ];
 
@@ -23,41 +28,52 @@ export default function App() {
   const [health, setHealth] = useState<Health | null>(null);
   const [models, setModels] = useState<Model[]>([]);
   const [model, setModel] = useState<string>(() => localStorage.getItem('lia.model') ?? '');
-  const [needToken, setNeedToken] = useState(false);
-  const [tokenDraft, setTokenDraft] = useState('');
-  const [tokenError, setTokenError] = useState('');
+  const [authState, setAuthState] = useState<AuthState | null>(null);
+  const [quota, setQuota] = useState<Quota | null>(null);
   const [booted, setBooted] = useState(false);
+
+  const isAdmin = authState?.user?.role === 'admin' || authState?.mode === 'token' || authState?.mode === 'local';
 
   const refresh = useCallback(async () => {
     try {
       const h = await api.get<Health>('/api/health');
       setHealth(h);
+      const st = await auth.state();
+      setAuthState(st);
+      if (st.user) {
+        try {
+          const me = await auth.me();
+          setQuota(me.quota);
+        } catch { /* la session a pu expirer entre-temps */ }
+      } else {
+        setQuota(null);
+      }
       const m = await api.get<{ models: Model[]; reachable: boolean }>('/api/models');
       setModels(m.models);
-      setNeedToken(false);
-      setBooted(true);
       setModel((cur) => {
         const saved = localStorage.getItem('lia.model');
         const exists = (n?: string) => !!n && m.models.some((x) => x.name === n);
         if (exists(cur)) return cur;
         if (exists(saved ?? '')) return saved!;
-        const pinned = m.models.find((x) => x.pinned)?.name;
-        return pinned ?? m.models[0]?.name ?? '';
+        return m.models.find((x) => x.pinned)?.name ?? m.models[0]?.name ?? '';
       });
     } catch (e) {
-      const err = e as { status?: number };
+      const err = e as { status?: number; needsSetup?: boolean };
       if (err.status === 401) {
-        setNeedToken(true);
-        setBooted(true);
-      } else {
-        setHealth(null);
+        try {
+          setAuthState(await auth.state());
+        } catch {
+          setAuthState({ needsSetup: false, setupLocalOnly: false, clients: true, user: null, mode: 'local', tokenMode: false });
+        }
       }
+    } finally {
+      setBooted(true);
     }
   }, []);
 
   useEffect(() => {
     void refresh();
-    const t = setInterval(() => void refresh(), 8000);
+    const t = setInterval(() => void refresh(), 10_000);
     return () => clearInterval(t);
   }, [refresh]);
 
@@ -67,20 +83,34 @@ export default function App() {
 
   const activeModel = useMemo(() => models.find((m) => m.name === model), [models, model]);
   const online = health?.ollama.reachable;
+  const needsAuth = authState && !authState.user && authState.mode !== 'token' && authState.mode !== 'local';
 
-  const saveToken = async () => {
-    setToken(tokenDraft);
-    setTokenError('');
-    try {
-      await api.get('/api/health');
-      await refresh();
-      if (!getToken()) setTokenError('Jeton vide');
-    } catch (e) {
-      const err = e as { status?: number; message?: string };
-      if (err.status === 401) setTokenError('Jeton refusé. Vérifie le terminal : « npm run token ».');
-      else setTokenError(err.message ?? 'Erreur inconnue');
-    }
+  const logout = async () => {
+    await auth.logout().catch(() => {});
+    setAuthState(null);
+    await refresh();
   };
+
+  if (!booted) {
+    return (
+      <div className="empty" style={{ height: '100vh' }}>
+        <div><span className="spinner" /> Connexion à la passerelle…</div>
+      </div>
+    );
+  }
+
+  if (needsAuth) {
+    return (
+      <Login
+        mode={authState?.needsSetup ? 'setup' : 'login'}
+        localMachine={authState?.clients !== false}
+        onDone={() => void refresh()}
+      />
+    );
+  }
+
+  const tabs = TABS.filter((t) => !t.admin || isAdmin);
+  const activeTab = tabs.some((t) => t.id === tab) ? tab : 'chat';
 
   return (
     <div className="shell">
@@ -89,12 +119,12 @@ export default function App() {
           <div className="brand-mark">◈</div>
           <div>
             <b>Local AI</b>
-            <span>contrôle 100 % local</span>
+            <span>{health?.gateway.https ? 'HTTPS' : 'réseau local'} · contrôle</span>
           </div>
         </div>
 
-        {TABS.map((t) => (
-          <button key={t.id} className={`nav-item ${tab === t.id ? 'active' : ''}`} onClick={() => setTab(t.id)}>
+        {tabs.map((t) => (
+          <button key={t.id} className={`nav-item ${activeTab === t.id ? 'active' : ''}`} onClick={() => setTab(t.id)}>
             <span className="ico">{t.ico}</span>
             {t.label}
           </button>
@@ -105,21 +135,34 @@ export default function App() {
             <span className={`dot ${online ? 'ok' : 'bad'}`} />
             Ollama {online ? `v${health?.ollama.version ?? '?'}` : 'hors ligne'}
           </div>
-          <div className="pill">
-            <span className={`dot ${health?.gateway.auth ? 'ok' : 'warn'}`} />
-            Jeton {health?.gateway.auth ? 'actif' : 'désactivé'}
-          </div>
-          <div className="pill">
-            <span className={`dot ${health?.gateway.audit ? 'ok' : 'warn'}`} />
-            Audit {health?.gateway.audit ? 'actif' : 'off'}
-          </div>
-          <div style={{ opacity: 0.7 }}>Passerelle :{health?.gateway.port ?? '—'}</div>
+          {quota && (
+            <div className="pill" title="Quota du jour">
+              <span className={`dot ${quota.exceeded ? 'bad' : quota.callsLeft < 30 ? 'warn' : 'ok'}`} />
+              {quota.calls}/{quota.maxCalls} appels
+            </div>
+          )}
+          {authState?.user ? (
+            <div className="stack" style={{ gap: 6 }}>
+              <div className="hint" style={{ padding: '2px 2px 0' }}>
+                <b style={{ color: 'var(--text)' }}>{authState.user.username}</b>
+                {' · '}{authState.user.role}
+              </div>
+              <button className="btn ghost" style={{ fontSize: 11, textAlign: 'left' }} onClick={() => void logout()}>
+                Se déconnecter
+              </button>
+            </div>
+          ) : (
+            <div className="hint" style={{ opacity: 0.7 }}>
+              {authState?.mode === 'token' ? 'accès par jeton API' : 'accès local'}
+            </div>
+          )}
+          <div style={{ opacity: 0.6 }}>Passerelle :{health?.gateway.port ?? '—'}</div>
         </div>
       </aside>
 
       <div className="main">
         <div className="topbar">
-          <h1>{TABS.find((t) => t.id === tab)?.label}</h1>
+          <h1>{tabs.find((t) => t.id === activeTab)?.label}</h1>
           <div className="spacer" />
           {activeModel && (
             <span className="pill" title={activeModel.name}>
@@ -127,50 +170,20 @@ export default function App() {
               {activeModel.params ? ` · ${activeModel.params}` : ''}
             </span>
           )}
-          <span className="pill">🔒 hors ligne</span>
+          <span className="pill" title={health?.gateway.https ? 'HTTPS actif' : 'HTTP sur réseau privé'}>
+            🔒 {health?.gateway.https ? 'chiffré' : 'LAN'}
+          </span>
         </div>
 
-        <div className={`content ${tab === 'chat' ? 'nopad' : ''}`}>
-          {!booted && <div className="empty"><div><span className="spinner" /> Connexion à la passerelle locale…</div></div>}
-
-          {booted && needToken && (
-            <div className="empty">
-              <div style={{ maxWidth: 460, width: '100%' }}>
-                <h3>Jeton d’accès requis</h3>
-                <p className="hint">
-                  Cette passerelle est protégée. Le jeton est généré localement au premier démarrage : récupère-le avec
-                  <code> npm run token</code> dans le dossier <code>app</code>.
-                </p>
-                <div className="stack" style={{ marginTop: 14, textAlign: 'left' }}>
-                  <input
-                    type="password"
-                    placeholder="Colle le jeton ici"
-                    value={tokenDraft}
-                    onChange={(e) => setTokenDraft(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && void saveToken()}
-                    autoFocus
-                  />
-                  {tokenError && <div className="err">{tokenError}</div>}
-                  <button className="btn primary" onClick={() => void saveToken()}>Déverrouiller</button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {booted && !needToken && (
-            <>
-              {tab === 'chat' && (
-                <Chat models={models} model={model} onModel={setModel} reachable={!!online} />
-              )}
-              {tab === 'models' && (
-                <Models models={models} onChanged={refresh} current={model} onUse={setModel} />
-              )}
-              {tab === 'library' && <Library />}
-              {tab === 'audit' && <Audit />}
-              {tab === 'security' && <Security health={health} onWipe={refresh} />}
-              {tab === 'architecture' && <Architecture dbSize={health ? fmtBytes(health.storage.sizeBytes) : '—'} />}
-            </>
-          )}
+        <div className={`content ${activeTab === 'chat' ? 'nopad' : ''}`}>
+          {activeTab === 'chat' && <Chat models={models} model={model} onModel={setModel} reachable={!!online} />}
+          {activeTab === 'models' && <Models models={models} onChanged={refresh} current={model} onUse={setModel} />}
+          {activeTab === 'library' && <Library />}
+          {activeTab === 'audit' && <Audit />}
+          {activeTab === 'users' && <Users />}
+          {activeTab === 'security' && <Security health={health} onWipe={refresh} />}
+          {activeTab === 'network' && <Network />}
+          {activeTab === 'architecture' && <Architecture dbSize={health ? fmtBytes(health.storage.sizeBytes) : '—'} />}
         </div>
       </div>
     </div>

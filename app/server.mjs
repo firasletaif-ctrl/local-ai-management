@@ -10,9 +10,11 @@
  *    ce qui permet d'ajouter auth par jeton, quotas, masquage et journal d'audit.
  */
 import http from 'node:http';
+import https from 'node:https';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual, scryptSync } from 'node:crypto';
 import { mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
 import { dirname, join, normalize, resolve, sep, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,6 +38,11 @@ const HOST = process.env.HOST || '127.0.0.1';
 const OLLAMA_URL = (process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
 const OLLAMA_KEY = process.env.OLLAMA_KEY || ''; // si tu mets Ollama derrière un reverse-proxy avec clé
 const APP_TOKEN = process.env.APP_TOKEN || '';
+const TLS_CERT = process.env.TLS_CERT || '';
+const TLS_KEY = process.env.TLS_KEY || '';
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const SESSION_DAYS = Number(process.env.SESSION_DAYS || 14);
+const LAN_ONLY = process.env.LAN_ONLY !== '0';
 const AUDIT = process.env.AUDIT !== '0';
 // Masquage par défaut, appliqué AVANT l'envoi du prompt au modèle.
 const MASK_DEFAULT = [
@@ -95,6 +102,19 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS model_meta (
     model TEXT PRIMARY KEY, label TEXT, purpose TEXT, pinned INTEGER DEFAULT 0
   );
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, pass_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL, last_seen TEXT
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+    ip TEXT, user_agent TEXT
+  );
+  CREATE TABLE IF NOT EXISTS quotas (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    max_calls_per_day INTEGER DEFAULT 300, max_chars_per_day INTEGER DEFAULT 600000
+  );
 `);
 
 if (process.env.APP_TOKEN === undefined && !existsSync(join(HERE, '.env.local'))) {
@@ -119,12 +139,12 @@ function applyMask(s) {
   return MASKS.reduce((acc, re) => acc.replace(re, '•••••'), s);
 }
 
-function audit({ route, model, promptChars, completionChars, ms, ip, ok = 1, note }) {
+function audit({ route, model, promptChars, completionChars, ms, ip, ok = 1, note, userId }) {
   if (!AUDIT) return;
   try {
-    db.prepare(`INSERT INTO audits(at,route,model,prompt_chars,completion_chars,ms,ip,ok,note)
-                VALUES(?,?,?,?,?,?,?,?,?)`)
-      .run(now(), route, model || null, promptChars | 0, completionChars | 0, ms | 0, ip || null, ok, note || null);
+    db.prepare(`INSERT INTO audits(at,route,model,prompt_chars,completion_chars,ms,ip,ok,note,user_id)
+                VALUES(?,?,?,?,?,?,?,?,?,?)`)
+      .run(now(), route, model || null, promptChars | 0, completionChars | 0, ms | 0, ip || null, ok, note || null, userId || null);
   } catch { /* l'audit ne doit jamais casser une requête */ }
 }
 
@@ -229,9 +249,148 @@ function retrieve(query, docIds, k = 4) {
   return scored.slice(0, k);
 }
 
+
+/* ------------------------------------------------------------------- auth */
+const isLoopback = (ip) => !ip || ip === '::1' || ip === '127.0.0.1' || ip.startsWith('127.') || ip.startsWith('::ffff:127.');
+const clientIp = (req) =>
+  (TRUST_PROXY && (req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '';
+
+function hashPassword(password, salt = randomBytes(16).toString('hex')) {
+  const hash = scryptSync(String(password), salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
+  return `scrypt$${salt}$${hash}`;
+}
+function verifyPassword(password, stored) {
+  const [kind, salt, hash] = String(stored || '').split('$');
+  if (kind !== 'scrypt' || !salt || !hash) return false;
+  const calc = scryptSync(String(password), salt, 64, { N: 16384, r: 8, p: 1 });
+  const ref = Buffer.from(hash, 'hex');
+  return calc.length === ref.length && timingSafeEqual(calc, ref);
+}
+
+const userCount = () => db.prepare('SELECT COUNT(*) n FROM users').get().n;
+const findUser = (username) => db.prepare('SELECT * FROM users WHERE username=?').get(String(username || '').toLowerCase().trim());
+
+function createUser({ username, password, role = 'user' }) {
+  const name = String(username || '').toLowerCase().trim();
+  if (!/^[a-z0-9._-]{3,32}$/.test(name)) throw Object.assign(new Error('Identifiant invalide (3 à 32 caractères : lettres, chiffres, . _ -)'), { code: 400, client: true });
+  if (String(password || '').length < 8) throw Object.assign(new Error('Mot de passe trop court (8 caractères minimum)'), { code: 400, client: true });
+  if (findUser(name)) throw Object.assign(new Error('Cet identifiant existe déjà'), { code: 409, client: true });
+  const id = uid();
+  db.prepare('INSERT INTO users(id,username,pass_hash,role,created_at) VALUES(?,?,?,?,?)')
+    .run(id, name, hashPassword(password), role === 'admin' ? 'admin' : 'user', now());
+  db.prepare('INSERT INTO quotas(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING').run(id);
+  return db.prepare('SELECT id,username,role,created_at FROM users WHERE id=?').get(id);
+}
+
+/** Ajoute une colonne si elle n'existe pas (migration sans perte de données). */
+function ensureColumn(table, column, ddl) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+  if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+}
+ensureColumn('audits', 'user_id', 'TEXT');
+ensureColumn('conversations', 'user_id', 'TEXT');
+
+const SESSION_COOKIE = 'lia_session';
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+function sessionToken(req) {
+  const c = parseCookies(req)[SESSION_COOKIE];
+  if (c) return c;
+  const h = req.headers.authorization || '';
+  return h.startsWith('Bearer ') ? h.slice(7) : (req.headers['x-lia-token'] || '');
+}
+function currentUser(req) {
+  const token = sessionToken(req);
+  if (!token) return null;
+  const row = db.prepare(`SELECT s.token, s.expires_at, u.id, u.username, u.role
+                          FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?`).get(token);
+  if (!row) return null;
+  if (row.expires_at < now()) {
+    db.prepare('DELETE FROM sessions WHERE token=?').run(token);
+    return null;
+  }
+  return { id: row.id, username: row.username, role: row.role, token: row.token };
+}
+function createSession(userId, req) {
+  const token = randomBytes(32).toString('base64url');
+  const id = uid();
+  const exp = new Date(Date.now() + SESSION_DAYS * 86_400_000).toISOString();
+  db.prepare('INSERT INTO sessions(id,user_id,token,created_at,expires_at,ip,user_agent) VALUES(?,?,?,?,?,?,?)')
+    .run(id, userId, token, now(), exp, clientIp(req), String(req.headers['user-agent'] || '').slice(0, 200));
+  db.prepare('UPDATE users SET last_seen=? WHERE id=?').run(now(), userId);
+  return { token, expiresAt: exp };
+}
+function sessionCookie(req, token, maxAgeSec) {
+  const secure = Boolean(TLS_CERT) || TRUST_PROXY;
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secure ? '; Secure' : ''}`;
+}
+const clearCookie = () => `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+
+/* --- limitation des tentatives de connexion (par IP) --- */
+const attempts = new Map();
+function throttle(req) {
+  const ip = clientIp(req);
+  const rec = attempts.get(ip) || { n: 0, until: 0 };
+  if (rec.until > Date.now()) {
+    const sec = Math.ceil((rec.until - Date.now()) / 1000);
+    throw Object.assign(new Error(`Trop de tentatives. Réessaie dans ${sec} s.`), { code: 429, client: true });
+  }
+  return () => {
+    const n = (attempts.get(ip)?.n || 0) + 1;
+    const until = n >= 5 ? Date.now() + Math.min(15 * 60_000, 30_000 * 2 ** (n - 5)) : 0;
+    attempts.set(ip, { n, until });
+  };
+}
+
+/* --- quotas journaliers --- */
+function quotaState(userId) {
+  const q = db.prepare('SELECT * FROM quotas WHERE user_id=?').get(userId)
+    || { max_calls_per_day: 300, max_chars_per_day: 600_000 };
+  const since = new Date(Date.now() - 86_400_000).toISOString();
+  const used = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(prompt_chars + completion_chars),0) c
+                           FROM audits WHERE user_id=? AND at>?`).get(userId, since) || { n: 0, c: 0 };
+  return {
+    maxCalls: q.max_calls_per_day, maxChars: q.max_chars_per_day,
+    calls: used.n, chars: used.c,
+    callsLeft: Math.max(0, q.max_calls_per_day - used.n),
+    charsLeft: Math.max(0, q.max_chars_per_day - used.c),
+    exceeded: used.n >= q.max_calls_per_day || used.c >= q.max_chars_per_day,
+  };
+}
+
+/** Décide si l'appel est autorisé : jeton technique, session utilisateur, ou boucle locale. */
+function authContext(req, url) {
+  const token = sessionToken(req);
+  if (!token) {
+    if (!TOKEN && userCount() === 0 && isLoopback(clientIp(req))) return { mode: 'local', user: null };
+    return { mode: 'none', user: null };
+  }
+  if (TOKEN && safeEqual(token, TOKEN)) return { mode: 'token', user: null };
+  const user = currentUser(req);
+  if (user) return { mode: 'session', user };
+  return { mode: 'none', user: null };
+}
+
+const requireUser = (ctx) => {
+  if (ctx.user) return ctx.user;
+  throw Object.assign(new Error('Session requise'), { code: 401 });
+};
+
+const requireAdmin = (ctx) => {
+  if (ctx.user?.role === 'admin') return;
+  if (ctx.mode === 'token') return; // jeton technique = accès total (scripts, cron)
+  throw Object.assign(new Error('Réservé aux administrateurs'), { code: 403, client: true });
+};
+
 /* ---------------------------------------------------------------- routes */
 const routes = [];
-const route = (method, path, handler, { auth = true } = {}) => routes.push({ method, path, handler, auth });
+const route = (method, path, handler, { auth = true, admin = false } = {}) => routes.push({ method, path, handler, auth, admin });
 
 /* --- santé ------------------------------------------------------------- */
 route('GET', '/api/health', async () => {
@@ -242,13 +401,156 @@ route('GET', '/api/health', async () => {
     if (r.ok) { ollamaOk = true; version = (await r.json()).version || null; }
     else error = `HTTP ${r.status}`;
   } catch (e) { error = e.message; }
+  const users = userCount();
   return {
-    ok: true, localOnly: true,
-    gateway: { port: PORT, host: HOST, auth: Boolean(TOKEN), audit: AUDIT, maskRules: MASKS.length },
+    ok: true, localOnly: isLoopback(HOST) || HOST === '0.0.0.0',
+    gateway: {
+      port: PORT, host: HOST, auth: Boolean(TOKEN), audit: AUDIT, maskRules: MASKS.length,
+      users, needsSetup: users === 0, https: Boolean(TLS_CERT), lanOnly: LAN_ONLY,
+      trustProxy: TRUST_PROXY,
+    },
     ollama: { url: OLLAMA_URL, reachable: ollamaOk, version, error, latencyMs: Date.now() - started },
     storage: { dbFile: DB_FILE, sizeBytes: existsSync(DB_FILE) ? readFileSync(DB_FILE).length : 0 },
   };
 }, { auth: false });
+
+/* --- installation / authentification ----------------------------------- */
+route('GET', '/api/auth/state', async ({ req }) => {
+  const users = userCount();
+  const me = currentUser(req);
+  const localHost = isLoopback(clientIp(req));
+  return {
+    needsSetup: users === 0,
+    // Le premier compte ne peut être créé que depuis la machine hôte (ou avec le jeton technique).
+    setupLocalOnly: users === 0 && !localHost && !TOKEN,
+    clients: localHost,
+    user: me ? { id: me.id, username: me.username, role: me.role } : null,
+    mode: me ? 'session' : TOKEN ? 'token' : 'local',
+    tokenMode: Boolean(TOKEN),
+  };
+}, { auth: false });
+
+route('POST', '/api/auth/setup', async ({ req, res, body }) => {
+  if (userCount() > 0) throw Object.assign(new Error('Un compte administrateur existe déjà'), { code: 409, client: true });
+  const localHost = isLoopback(clientIp(req));
+  if (!localHost && !TOKEN) {
+    throw Object.assign(new Error("La création du premier compte doit se faire depuis la machine qui héberge l'application"), { code: 403, client: true });
+  }
+  const user = createUser({ username: body.username, password: body.password, role: 'admin' });
+  db.prepare('UPDATE quotas SET max_calls_per_day=100000, max_chars_per_day=100000000 WHERE user_id=?').run(user.id);
+  const session = createSession(user.id, req);
+  res.setHeader('Set-Cookie', sessionCookie(req, session.token, SESSION_DAYS * 86400));
+  audit({ route: '/api/auth/setup', ip: clientIp(req), note: `admin créé : ${user.username}`, userId: user.id });
+  return { user, expiresAt: session.expiresAt };
+}, { auth: false });
+
+route('POST', '/api/auth/login', async ({ req, res, body }) => {
+  const fail = throttle(req);
+  const user = findUser(body.username);
+  if (!user || !verifyPassword(body.password, user.pass_hash)) {
+    fail();
+    audit({ route: '/api/auth/login', ip: clientIp(req), ok: 0, note: `échec connexion: ${String(body.username || '').slice(0, 40)}` });
+    throw Object.assign(new Error('Identifiant ou mot de passe incorrect'), { code: 401, client: true });
+  }
+  attempts.delete(clientIp(req));
+  const session = createSession(user.id, req);
+  res.setHeader('Set-Cookie', sessionCookie(req, session.token, SESSION_DAYS * 86400));
+  audit({ route: '/api/auth/login', ip: clientIp(req), note: `connexion: ${user.username}`, userId: user.id });
+  return { user: { id: user.id, username: user.username, role: user.role }, expiresAt: session.expiresAt };
+}, { auth: false });
+
+route('POST', '/api/auth/logout', async ({ req, res }) => {
+  const token = sessionToken(req);
+  if (token) db.prepare('DELETE FROM sessions WHERE token=?').run(token);
+  res.setHeader('Set-Cookie', clearCookie());
+  return { ok: true };
+}, { auth: false });
+
+route('GET', '/api/auth/me', async ({ req }) => {
+  const me = currentUser(req);
+  if (!me) throw Object.assign(new Error('Non connecté'), { code: 401 });
+  return { user: { id: me.id, username: me.username, role: me.role }, quota: quotaState(me.id) };
+});
+
+route('POST', '/api/auth/password', async ({ req, body }) => {
+  const token = sessionToken(req);
+  const row = token ? db.prepare('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?').get(token) : null;
+  if (!row) throw Object.assign(new Error('Session requise'), { code: 401, client: true });
+  if (!verifyPassword(body.current, row.pass_hash)) throw Object.assign(new Error('Mot de passe actuel incorrect'), { code: 401, client: true });
+  if (String(body.next || '').length < 8) throw Object.assign(new Error('Nouveau mot de passe trop court (8 caractères)'), { code: 400, client: true });
+  db.prepare('UPDATE users SET pass_hash=? WHERE id=?').run(hashPassword(body.next), row.id);
+  // invalide les autres sessions
+  db.prepare('DELETE FROM sessions WHERE user_id=? AND token<>?').run(row.id, token);
+  audit({ route: '/api/auth/password', ip: clientIp(req), note: 'mot de passe changé', userId: row.id });
+  return { ok: true };
+});
+
+/* --- administration des utilisateurs ----------------------------------- */
+const publicUser = (u) => ({ id: u.id, username: u.username, role: u.role, created_at: u.created_at, last_seen: u.last_seen });
+
+route('GET', '/api/users', async (ctx) => {
+  requireAdmin(ctx);
+  const users = db.prepare('SELECT * FROM users ORDER BY created_at').all().map((u) => ({
+    ...publicUser(u),
+    quota: quotaState(u.id),
+    sessions: db.prepare('SELECT COUNT(*) n FROM sessions WHERE user_id=? AND expires_at>?').get(u.id, now()).n,
+  }));
+  const sessions = db.prepare(`SELECT s.id, s.ip, s.user_agent, s.created_at, s.expires_at, u.username
+                               FROM sessions s JOIN users u ON u.id=s.user_id
+                               WHERE s.expires_at>? ORDER BY s.created_at DESC LIMIT 50`).all(now());
+  return { users, sessions, me: ctx.user?.id || null };
+});
+
+route('POST', '/api/users', async (ctx) => {
+  requireAdmin(ctx);
+  const user = createUser({ username: ctx.body.username, password: ctx.body.password, role: ctx.body.role });
+  audit({ route: '/api/users', ip: clientIp(ctx.req), note: `utilisateur créé: ${user.username}`, userId: ctx.user?.id });
+  return publicUser(user);
+});
+
+route('PATCH', '/api/users/:id', async (ctx) => {
+  requireAdmin(ctx);
+  const target = db.prepare('SELECT * FROM users WHERE id=?').get(ctx.params.id);
+  if (!target) throw Object.assign(new Error('Utilisateur introuvable'), { code: 404, client: true });
+  const b = ctx.body || {};
+  if (b.password !== undefined) {
+    if (String(b.password).length < 8) throw Object.assign(new Error('Mot de passe trop court (8 caractères)'), { code: 400, client: true });
+    db.prepare('UPDATE users SET pass_hash=? WHERE id=?').run(hashPassword(b.password), target.id);
+    db.prepare('DELETE FROM sessions WHERE user_id=?').run(target.id);
+  }
+  if (b.role !== undefined && b.role !== target.role) {
+    if (target.role === 'admin' && b.role !== 'admin') {
+      const admins = db.prepare("SELECT COUNT(*) n FROM users WHERE role='admin'").get().n;
+      if (admins <= 1) throw Object.assign(new Error('Impossible de retirer le dernier administrateur'), { code: 400, client: true });
+    }
+    db.prepare('UPDATE users SET role=? WHERE id=?').run(b.role === 'admin' ? 'admin' : 'user', target.id);
+  }
+  if (b.maxCalls !== undefined || b.maxChars !== undefined) {
+    db.prepare(`INSERT INTO quotas(user_id,max_calls_per_day,max_chars_per_day) VALUES(?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                  max_calls_per_day=COALESCE(excluded.max_calls_per_day, quotas.max_calls_per_day),
+                  max_chars_per_day=COALESCE(excluded.max_chars_per_day, quotas.max_chars_per_day)`)
+      .run(target.id, b.maxCalls ?? null, b.maxChars ?? null);
+  }
+  audit({ route: `/api/users/${target.id}`, ip: clientIp(ctx.req), note: 'compte modifié', userId: ctx.user?.id });
+  return publicUser(db.prepare('SELECT * FROM users WHERE id=?').get(target.id));
+});
+
+route('DELETE', '/api/users/:id', async (ctx) => {
+  requireAdmin(ctx);
+  if (ctx.params.id === ctx.user?.id) throw Object.assign(new Error('Tu ne peux pas supprimer ton propre compte'), { code: 400, client: true });
+  const target = db.prepare('SELECT * FROM users WHERE id=?').get(ctx.params.id);
+  if (!target) throw Object.assign(new Error('Utilisateur introuvable'), { code: 404, client: true });
+  db.prepare('DELETE FROM users WHERE id=?').run(target.id);
+  audit({ route: `/api/users/${target.id}`, ip: clientIp(ctx.req), note: `compte supprimé: ${target.username}`, userId: ctx.user?.id });
+  return { ok: true };
+});
+
+route('DELETE', '/api/sessions/:id', async (ctx) => {
+  requireAdmin(ctx);
+  db.prepare('DELETE FROM sessions WHERE id=?').run(ctx.params.id);
+  return { ok: true };
+});
 
 /* --- modèles ----------------------------------------------------------- */
 route('GET', '/api/models', async () => {
@@ -323,7 +625,7 @@ function buildMessages({ messages, model, system, temperature, num_ctx, useLibra
   };
 }
 
-async function handleChat({ req, res, url, body }) {
+async function handleChat({ req, res, url, body, user }) {
   const started = Date.now();
   const model = text(body.model, 200) || db.prepare(`SELECT value FROM settings WHERE key='default_model'`).get()?.value || '';
   if (!model) throw Object.assign(new Error('Aucun modèle sélectionné'), { code: 400 });
@@ -332,7 +634,7 @@ async function handleChat({ req, res, url, body }) {
   const upstream = await ollama('/api/chat', { method: 'POST', body: payload });
   if (!upstream.ok || !upstream.body) {
     const t = await upstream.text().catch(() => '');
-    audit({ route: '/api/chat', model, promptChars, ok: 0, note: t.slice(0, 200), ip: req.socket.remoteAddress });
+    audit({ route: '/api/chat', model, promptChars, ok: 0, note: t.slice(0, 200), ip: clientIp(req), userId: user?.id });
     throw Object.assign(new Error(`Ollama ${upstream.status}: ${t.slice(0, 300)}`), { code: 502 });
   }
 
@@ -408,10 +710,10 @@ async function handleChat({ req, res, url, body }) {
     throw e;
   }
   res.end();
-  audit({ route: '/api/chat', model, promptChars, completionChars: completion, ms: Date.now() - started, ip: req.socket.remoteAddress });
+  audit({ route: '/api/chat', model, promptChars, completionChars: completion, ms: Date.now() - started, ip: clientIp(req), userId: user?.id });
 }
 
-route('POST', '/api/chat', handleChat);
+route('POST', '/api/chat', ({ req, res, url, body, user }) => handleChat({ req, res, url, body, user }));
 
 /* --- conversations ------------------------------------------------------ */
 route('GET', '/api/conversations', async () => {
@@ -533,10 +835,63 @@ route('DELETE', '/api/library/:id', async ({ params }) => {
   return { ok: true };
 });
 
+/* --- outils de déploiement réseau -------------------------------------- */
+route('GET', '/api/net/info', async ({ req }) => {
+  const nets = networkInterfaces();
+  const addresses = [];
+  for (const [name, list] of Object.entries(nets)) {
+    for (const n of list || []) {
+      if (n.family === 'IPv4' && !n.internal) addresses.push({ iface: name, address: n.address });
+    }
+  }
+  return {
+    host: HOST, port: PORT, https: Boolean(TLS_CERT), lanOnly: LAN_ONLY,
+    ollamaUrl: OLLAMA_URL, dataDir: DATA_DIR, node: process.version, platform: `${process.platform} ${process.arch}`,
+    addresses,
+    urls: addresses.map((a) => `http${TLS_CERT ? 's' : ''}://${a.address}:${PORT}`),
+    firewall: {
+      linux: `sudo ufw allow from 192.168.0.0/16 to any port ${PORT} proto tcp`,
+      macos: `# Réglages Système → Réseau → Pare-feu → Autoriser node`,
+      windows: `New-NetFirewallRule -DisplayName "Local AI" -Direction Inbound -LocalPort ${PORT} -Protocol TCP -Action Allow -Profile Private`,
+    },
+    certCmd: `openssl req -x509 -newkey rsa:2048 -nodes -keyout tls/key.pem -out tls/cert.pem -days 825 -subj "/CN=local-ai" -addext "subjectAltName=IP:${addresses[0]?.address || '192.168.1.10'}"`,
+  };
+});
+
+route('POST', '/api/net/test', async (ctx) => {
+  requireAdmin(ctx);
+  let target = String(ctx.body?.url || OLLAMA_URL).trim();
+  if (!/^https?:\/\/[^\s]+$/.test(target)) throw Object.assign(new Error('URL invalide (http:// ou https://)'), { code: 400, client: true });
+  const started = Date.now();
+  try {
+    const r = await fetch(`${target.replace(/\/+$/, '')}/api/tags`, {
+      signal: AbortSignal.timeout(4000),
+      headers: OLLAMA_KEY && target === OLLAMA_URL ? { Authorization: `Bearer ${OLLAMA_KEY}` } : {},
+    });
+    const body = await r.json().catch(() => ({}));
+    const list = (body.models || []).map((m) => m.name);
+    return {
+      ok: r.ok, status: r.status, ms: Date.now() - started,
+      models: list.length, sample: list.slice(0, 6),
+      note: r.ok ? 'Moteur joignable' : `Réponse HTTP ${r.status}`,
+      keyed: Boolean(OLLAMA_KEY) && target === OLLAMA_URL,
+    };
+  } catch (e) {
+    return {
+      ok: false, status: 0, ms: Date.now() - started, models: 0, sample: [],
+      note: /timeout|abort/i.test(e.name + e.message) ? 'Délai dépassé : pare-feu ou mauvaise IP'
+        : /ENOTFOUND|EAI_AGAIN/i.test(e.message) ? 'Hôte introuvable : vérifie le nom ou l’IP'
+        : `Échec : ${e.message}`,
+    };
+  }
+});
+
 /* --- audit / réglages / effacement ------------------------------------- */
 route('GET', '/api/audit', async ({ url }) => {
   const limit = clamp(Number(url.searchParams.get('limit')) || 100, 1, 1000);
-  const rows = db.prepare('SELECT * FROM audits ORDER BY id DESC LIMIT ?').all(limit);
+  const rows = db.prepare(`SELECT a.*, u.username FROM audits a
+                           LEFT JOIN users u ON u.id=a.user_id
+                           ORDER BY a.id DESC LIMIT ?`).all(limit);
   const totals = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(prompt_chars),0) p, COALESCE(SUM(completion_chars),0) c,
                              COALESCE(SUM(ms),0) ms FROM audits`).get();
   return { entries: rows, totals };
@@ -631,25 +986,57 @@ function safeEqual(a, b) {
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
-function authorized(req, url) {
-  if (!TOKEN) return true;
-  const h = req.headers.authorization || '';
-  const bearer = h.startsWith('Bearer ') ? h.slice(7) : '';
-  const token = bearer || url.searchParams.get('token') || req.headers['x-lia-token'] || '';
-  return token && safeEqual(token, TOKEN);
+/** Vérifie que la requête vient bien du réseau local (RFC 1918, CGNAT, loopback). */
+function isPrivateAddress(ip) {
+  const a = String(ip || '').replace(/^::ffff:/, '');
+  if (a === '::1' || a === '') return true;
+  if (a.startsWith('127.') || a.startsWith('10.') || a.startsWith('192.168.')) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(a)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(a)) return true; // Tailscale / CGNAT
+  if (a.startsWith('169.254.') || a.startsWith('fe80:') || a.startsWith('fd') || a.startsWith('fc')) return true;
+  return false;
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+const wildcardMatch = (pattern, value) =>
+  new RegExp('^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^.]+') + '$').test(value);
+
+const handler = async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
   const origin = req.headers.origin;
-  res.__cors = origin && ALLOWED_ORIGINS.includes(origin)
-    ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin', 'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-LIA-Token', 'Access-Control-Allow-Methods': 'GET,POST,PATCH,PUT,DELETE,OPTIONS' }
+  const ip = clientIp(req);
+  // CORS : origines déclarées, ou toute origine du réseau local si le mode LAN est actif.
+  let allowedOrigin = null;
+  if (origin) {
+    if (ALLOWED_ORIGINS.includes(origin)) allowedOrigin = origin;
+    else if (LAN_ONLY && isPrivateAddress(ip)) {
+      try {
+        const host = new URL(origin).hostname;
+        if (isPrivateAddress(host)) allowedOrigin = origin;
+        // Origines explicites acceptant les sous-domaines (ex. https://*.e2b.app pour un aperçu hébergé)
+        else if (ALLOWED_ORIGINS.some((pat) => pat.includes('*') && wildcardMatch(pat, origin))) allowedOrigin = origin;
+      } catch { /* origine invalide */ }
+    }
+  }
+  res.__cors = allowedOrigin
+    ? { 'Access-Control-Allow-Origin': allowedOrigin, Vary: 'Origin', 'Access-Control-Allow-Credentials': 'true', 'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-LIA-Token', 'Access-Control-Allow-Methods': 'GET,POST,PATCH,PUT,DELETE,OPTIONS' }
     : {};
 
-  if (req.method === 'OPTIONS') { res.writeHead(204, res.__cors); return res.end(); }
+  // En-têtes de durcissement (app servie en HTTPS ou derrière un proxy).
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+  if (req.method === 'OPTIONS') {
+    delete res.__cors['Access-Control-Allow-Credentials'];
+    if (res.__cors['Access-Control-Allow-Origin'] === undefined) res.__cors = {};
+    else res.__cors['Access-Control-Allow-Credentials'] = 'true';
+    res.writeHead(204, res.__cors);
+    return res.end();
+  }
 
   if (!url.pathname.startsWith('/api/')) {
-    if (DEV) return json(res, 200, { hint: 'Frontend Vite sur http://127.0.0.1:5173 (npm run dev). En production, lance npm run build.' , api: '/api/health' });
+    if (DEV) return json(res, 200, { hint: 'Frontend Vite sur http://127.0.0.1:5173 (npm run dev). En production, lance npm run build.', api: '/api/health' });
     if (serveStatic(res, url.pathname)) return;
     return json(res, 404, { error: 'Introuvable' });
   }
@@ -657,34 +1044,74 @@ const server = http.createServer(async (req, res) => {
   const m = matchRoute(req.method, url.pathname);
   if (!m) return json(res, 404, { error: 'Route inconnue', path: url.pathname, method: req.method });
 
-  if (m.route.auth && !authorized(req, url)) {
-    audit({ route: url.pathname, ip: req.socket.remoteAddress, ok: 0, note: 'auth refusée' });
-    return json(res, 401, { error: 'Jeton manquant ou invalide', hint: 'Envoie Authorization: Bearer <jeton> (voir npm run token).' });
+  // Connexion exigée dès qu'un compte existe ou qu'un jeton est configuré.
+  const ctx = { req, res, url, params: m.params, body: {}, ip, user: null, mode: 'none' };
+  const needsAuth = m.route.auth || m.route.admin;
+  if (needsAuth) {
+    const auth = authContext(req, url);
+    if (auth.mode === 'none') {
+      audit({ route: url.pathname, ip, ok: 0, note: 'accès refusé : non authentifié' });
+      return json(res, 401, {
+        error: userCount() === 0 ? 'Installation requise' : 'Authentification requise',
+        needsSetup: userCount() === 0,
+        hint: 'Connecte-toi depuis l’interface. Pour les scripts : Authorization: Bearer <jeton> (npm run token).',
+      });
+    }
+    ctx.user = auth.user;
+    ctx.mode = auth.mode;
   }
 
   try {
-    let body = {};
     if (req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT') {
-      body = await readBody(req);
+      ctx.body = await readBody(req);
     }
-    const out = await m.route.handler({ req, res, url, params: m.params, body });
+    if (m.route.admin) requireAdmin(ctx);
+
+    // Quotas : vérification avant toute génération.
+    if (m.route.path === '/api/chat' && ctx.user) {
+      const q = quotaState(ctx.user.id);
+      if (q.exceeded) {
+        audit({ route: '/api/chat', ip, ok: 0, note: 'quota journalier atteint', userId: ctx.user.id });
+        throw Object.assign(new Error(`Quota journalier atteint (${q.calls}/${q.maxCalls} appels, ${q.chars} caractères). Réessaie demain ou demande une augmentation.`), { code: 429, client: true });
+      }
+    }
+
+    const out = await m.route.handler(ctx);
     if (res.writableEnded) return;
     if (out !== undefined) json(res, 200, out);
     else res.end();
   } catch (e) {
     const code = e.code && e.code >= 400 ? e.code : 500;
-    if (!e.client) audit({ route: url.pathname, ip: req.socket.remoteAddress, ok: 0, note: `erreur ${code}: ${String(e.message).slice(0, 150)}` });
+    if (!e.client) {
+      audit({ route: url.pathname, ip, ok: 0, note: `erreur ${code}: ${String(e.message).slice(0, 150)}`, userId: ctx.user?.id });
+      console.error(`[${req.method} ${url.pathname}]`, e.message);
+    }
     if (!res.headersSent) json(res, code, { error: e.message || 'Erreur interne' });
     else res.end();
-    console.error(`[${req.method} ${url.pathname}]`, e.message);
   }
-});
+};
+
+// HTTP ou HTTPS (si un certificat est fourni).
+const server = TLS_CERT && TLS_KEY
+  ? https.createServer({ cert: readFileSync(TLS_CERT), key: readFileSync(TLS_KEY) }, handler)
+  : http.createServer(handler);
 
 server.listen(PORT, HOST, () => {
-  console.log(`\n  🧠 Local AI Management — passerelle locale`);
-  console.log(`     http://${HOST}:${PORT}`);
-  console.log(`     Ollama  : ${OLLAMA_URL}`);
-  console.log(`     Données : ${DB_FILE}`);
-  console.log(`     Jeton   : ${TOKEN ? (APP_TOKEN ? 'défini via APP_TOKEN' : 'généré en base (npm run token)') : 'désactivé'}`);
-  console.log(`     Audit   : ${AUDIT ? 'activé' : 'désactivé'} · Masquage : ${MASKS.length} règle(s)\n`);
+  const scheme = TLS_CERT ? 'https' : 'http';
+  const shown = HOST === '0.0.0.0' ? '<ip-du-serveur>' : HOST;
+  console.log(`\n  🧠 Local AI Management`);
+  console.log(`     Interface : ${scheme}://${shown}:${PORT}`);
+  console.log(`     Ollama    : ${OLLAMA_URL}`);
+  console.log(`     Données   : ${DB_FILE}`);
+  console.log(`     Écoute    : ${HOST}${TLS_CERT ? ' (HTTPS)' : ' (HTTP)'}`);
+  console.log(`     Comptes   : ${userCount() === 0 ? 'aucun → configuration au premier accès' : `${userCount()} utilisateur(s)`}`);
+  console.log(`     Jeton API : ${TOKEN ? (APP_TOKEN ? 'défini via APP_TOKEN' : 'généré en base (npm run token)') : 'désactivé'}`);
+  console.log(`     Audit     : ${AUDIT ? 'activé' : 'désactivé'} · Masquage : ${MASKS.length} règle(s)`);
+  if (HOST === '0.0.0.0') {
+    console.log(`\n  ⚠  Écoute sur toutes les interfaces. Depuis un autre PC du réseau :`);
+    console.log(`     ${scheme}://<ip-locale-de-ce-pc>:${PORT}`);
+    console.log(`     Vérifie que le compte admin est créé et que le pare-feu n'ouvre que le LAN.\n`);
+  } else {
+    console.log('');
+  }
 });
