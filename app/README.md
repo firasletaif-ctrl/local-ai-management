@@ -1,32 +1,19 @@
-# React + TypeScript + Vite
+# app — passerelle locale + console
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Voir le **[README principal](../README.md)** et **[PROPOSITIONS.md](../PROPOSITIONS.md)**.
 
-Currently, two official plugins are available:
+Raccourcis :
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+npm install
+npm run dev      # passerelle :8787 + interface :5173
+npm run token    # réaffiche le jeton d'accès
+npm run smoke    # teste auth, CORS, masquage, RAG, audit
+npm run build && npm start   # production sur :8787 (un seul port)
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+Le moteur par défaut est `http://127.0.0.1:11434` (Ollama).
+Pour tester sans modèle : `node scripts/mock-ollama.mjs` puis
+`OLLAMA_URL=http://127.0.0.1:11436 npm run dev`.
+
+**Ne versionne jamais** `data/`, `.env.local` ni `dist/` (déjà dans `.gitignore`).
