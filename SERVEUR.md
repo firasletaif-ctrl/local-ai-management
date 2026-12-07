@@ -1,5 +1,8 @@
 # Déploiement deux PC — Ollama sur le gros PC, interface depuis l'autre
 
+> **Jamais installé ?** Le parcours guidé de bout en bout, sans rien sauter, est dans
+> **[TUTO.md](TUTO.md)**. Ce fichier suppose l'application déjà installée et se concentre sur le réseau.
+>
 > **Hôte macOS ?** Commence par la [section macOS](#0-macos-le-gros-pc-est-un-mac) ci-dessous :
 > elle remplace les étapes 1, 3, 4 et 6 pour un Mac. Le reste (principe, montages, Tailscale, dépannage)
 > s'applique tel quel.

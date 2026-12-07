@@ -29,6 +29,9 @@ Navigateur (React)  ──/api/chat, SSE──►  Passerelle Node (:8787)  ─�
 
 C'est exactement ce que fait ce dépôt. Détails et alternatives : **[PROPOSITIONS.md](PROPOSITIONS.md)**.
 
+**Première fois ?** Suis le **[tuto complet pas à pas](TUTO.md)** : de zéro (Mac vierge) jusqu'à
+l'accès depuis ton autre PC, avec les tests de validation à chaque étape.
+
 **Deux PC ?** Ollama sur la machine GPU, interface depuis l'autre poste du réseau :
 suis **[SERVEUR.md](SERVEUR.md)** (comptes, HTTPS, pare-feu, systemd, Tailscale, dépannage).
 
