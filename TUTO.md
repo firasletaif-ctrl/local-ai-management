@@ -6,6 +6,9 @@ réseau.
 
 Compte 45 minutes, dont 10 de téléchargements.
 
+> 🚨 **Trop long ?** Lis **[DEMARRER.md](DEMARRER.md)** à la place : une seule page, zéro jargon.
+> Ce tuto-ci est pour quand tu veux comprendre chaque étape.
+>
 > **Le raccourci** : les références rapides sont dans [README.md](README.md) (usage quotidien),
 > [SERVEUR.md](SERVEUR.md) (réseau, HTTPS, dépannage) et [PROPOSITIONS.md](PROPOSITIONS.md) (choix
 > d'architecture). Ce fichier-ci est le parcours guidé, dans l'ordre, sans rien sauter.

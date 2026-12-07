@@ -1,4 +1,6 @@
-# Local AI Management — contrôler des IA en local (Ollama)
+# Local AI Management — ton IA privée sur ton Mac
+
+> 😵‍💫 **Perdu ? Commence par [DÉMARRER.md](DEMARRER.md)** — une page, sans jargon, en 11 points.
 
 Système complet pour piloter tes modèles Ollama depuis une interface web, **sans qu'aucune donnée ne sorte de ta machine**.
 
