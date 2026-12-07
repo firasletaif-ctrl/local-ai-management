@@ -230,8 +230,13 @@ export type NetInfo = {
   system: { hostname: string; bonjour: string; mac: boolean; release: string; memoryGb: number; cpus: number };
   addresses: { iface: string; address: string }[];
   urls: string[];
+  remote: {
+    installed: boolean; running?: boolean; backend?: string | null; cli?: string;
+    ip?: string | null; dnsName?: string | null; url?: string | null; urlDns?: string | null; peers?: number;
+  };
   commands: {
     ollamaLan: string; firewall: string; port80: string; stayAwake: string; ollamaMemory: string;
+    tailscaleInstall: string; tailscaleShare: string; cloudflared: string;
   };
   firewall: { linux: string; macos: string; windows: string };
   certCmd: string;

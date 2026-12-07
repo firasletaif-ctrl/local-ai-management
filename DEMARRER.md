@@ -199,6 +199,22 @@ Un seul fichier, sur ton Mac : `app/data/lia.db`.
 
 ---
 
+## 10 bis. Y accéder quand je ne suis pas chez moi
+
+Installe **Tailscale** (gratuit) sur le Mac **et** sur ton téléphone, connectés au même compte.
+
+```bash
+brew install --cask tailscale
+open -a Tailscale
+```
+
+Puis, depuis n'importe où : ouvre `http://<nom-de-ton-mac>.<ton-tailnet>.ts.net:8787`.
+L'adresse exacte s'affiche dans l'onglet **Réseau & déploiement** de l'appli.
+
+> ⚠️ Ne JAMAIS ouvrir un port sur ta box pour ça. Détails : [EXTERIEUR.md](EXTERIEUR.md).
+
+---
+
 ## 11. Une seule règle d'or
 
 > ⚠️ **Ne jamais ouvrir les ports 8787 ou 11434 sur ta box Internet.**

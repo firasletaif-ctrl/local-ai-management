@@ -303,6 +303,93 @@ export default function Network() {
         )}
       </div>
 
+
+      {/* ---------- accès depuis l'extérieur ---------- */}
+      <div className="card" style={{ borderColor: '#2e3a4a' }}>
+        <h2>Accès depuis l’extérieur (hôtel, bureau, 4G)</h2>
+        <p className="hint" style={{ marginTop: 0 }}>
+          Trois approches. La première est <b>la bonne dans 95 % des cas</b> : un VPN privé,
+          aucun port ouvert sur ta box, ton IA reste invisible depuis Internet.
+        </p>
+
+        {info?.remote.installed ? (
+          <div className="card" style={{ background: '#121419', marginBottom: 12, borderColor: info.remote.running ? '#2c4a3d' : '#4a3a1e' }}>
+            <div className="row" style={{ marginBottom: 6 }}>
+              <span className={`dot ${info.remote.running ? 'ok' : 'warn'}`} />
+              <b style={{ fontSize: 13.5 }}>
+                {info.remote.running ? 'Tailscale connecté' : 'Tailscale installé, mais déconnecté'}
+              </b>
+              {info.remote.running && <span className="tag">{info.remote.peers ?? 0} appareil(s) en ligne</span>}
+            </div>
+            {info.remote.urlDns && (
+              <div className="row" style={{ gap: 8, marginTop: 6 }}>
+                <span className="hint">Depuis ton téléphone ou un autre PC :</span>
+                <code className="tag mono" style={{ padding: '4px 8px', color: '#6ee7b7' }}>{info.remote.urlDns}</code>
+                <Copy text={info.remote.urlDns} />
+              </div>
+            )}
+            {!info.remote.running && (
+              <p className="hint" style={{ margin: '8px 0 0' }}>
+                Ouvre l’app Tailscale sur ce Mac et connecte-toi, puis reviens rafraîchir.
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="warnbox" style={{ marginBottom: 12 }}>
+            Tailscale n’est pas détecté sur ce Mac. C’est l’option recommandée : gratuite,
+            chiffrée de bout en bout, et elle ne demande <b>aucune</b> ouverture de port.
+          </div>
+        )}
+
+        <div className="stack">
+          <div className="card" style={{ background: '#121419' }}>
+            <div className="row" style={{ marginBottom: 8 }}>
+              <b style={{ fontSize: 13.5 }}>1 · Tailscale — recommandé</b>
+              <span className="tag" style={{ color: '#6ee7b7', borderColor: '#2c4a3d' }}>le plus sûr</span>
+              <div style={{ flex: 1 }} />
+              <Copy text={info?.commands.tailscaleInstall ?? ''} />
+            </div>
+            <pre className="mono" style={{ margin: 0, fontSize: 11.5, lineHeight: 1.6, color: '#b9bfca', overflowX: 'auto' }}>
+              {info?.commands.tailscaleInstall ?? 'brew install --cask tailscale'}
+            </pre>
+            <ul className="hint" style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+              <li>Installe l’app sur le Mac <b>et</b> sur ton téléphone / PC portable, connectés au <b>même compte</b>.</li>
+              <li>Chaque appareil reçoit une adresse privée : ton IA répond comme si tu étais à la maison.</li>
+              <li>Rien n’est visible depuis Internet : un scan de ports ne trouvera jamais ton Mac.</li>
+            </ul>
+          </div>
+
+          <div className="card" style={{ background: '#121419' }}>
+            <div className="row" style={{ marginBottom: 8 }}>
+              <b style={{ fontSize: 13.5 }}>2 · Tunnel Cloudflare — invités sans VPN</b>
+              <span className="tag">si tu veux une adresse web classique</span>
+              <div style={{ flex: 1 }} />
+              <Copy text={info?.commands.cloudflared ?? ''} />
+            </div>
+            <pre className="mono" style={{ margin: 0, fontSize: 11.5, lineHeight: 1.6, color: '#b9bfca', overflowX: 'auto' }}>
+              {info?.commands.cloudflared ?? 'cloudflared tunnel run --url http://localhost:8787 mon-ia'}
+            </pre>
+            <ul className="hint" style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+              <li>Ton IA devient joignable à une adresse HTTPS publique, sans ouvrir de port.</li>
+              <li><b>Exige absolument</b> : compte administrateur solide, quotas serrés, HTTPS actif.</li>
+              <li>Ajoute une couche d’authentification côté Cloudflare (Access) si c’est un partage durable.</li>
+            </ul>
+          </div>
+
+          <div className="card" style={{ background: '#121419', borderColor: '#4a2626' }}>
+            <div className="row" style={{ marginBottom: 8 }}>
+              <b style={{ fontSize: 13.5 }}>3 · Redirection de port sur la box</b>
+              <span className="tag" style={{ color: '#ffb4b4', borderColor: '#4a2626' }}>déconseillé</span>
+            </div>
+            <p className="hint" style={{ margin: 0 }}>
+              Ça marche techniquement, mais ton Mac devient scannable depuis Internet en quelques heures.
+              Si tu y tiens vraiment : HTTPS obligatoire, compte admin unique, quotas bas, et surveille le
+              journal d’audit. <b>Ne fais jamais ça pour Ollama (:11434)</b>, qui n’a aucun mot de passe.
+            </p>
+          </div>
+        </div>
+      </div>
+
       <div className="card">
         <h2>{mac ? 'Recette macOS, du plus simple au plus solide' : 'Recette de déploiement'}</h2>
         <div className="stack">

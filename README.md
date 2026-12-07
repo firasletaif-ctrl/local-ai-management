@@ -40,6 +40,9 @@ l'accès depuis ton autre PC, avec les tests de validation à chaque étape.
 **Deux PC ?** Ollama sur la machine GPU, interface depuis l'autre poste du réseau :
 suis **[SERVEUR.md](SERVEUR.md)** (comptes, HTTPS, pare-feu, systemd, Tailscale, dépannage).
 
+**Depuis l'extérieur (hôtel, 4G)** : **[EXTERIEUR.md](EXTERIEUR.md)** — Tailscale (recommandé, aucun
+port ouvert), tunnel Cloudflare, et pourquoi éviter la redirection de port.
+
 **Mac comme hôte ?** Section [0. macOS](SERVEUR.md#0-macos-le-gros-pc-est-un-mac) : Ollama est une
 app gérée par launchd, l'accès passe par le nom Bonjour `<nom>.local`, la veille doit être désactivée
 et la mémoire unifiée dicte le choix du modèle. Diagnostic automatique : `npm run check:mac`.

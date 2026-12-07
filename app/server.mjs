@@ -838,8 +838,53 @@ route('DELETE', '/api/library/:id', async ({ params }) => {
   return { ok: true };
 });
 
+
+/* ---------------------------------------------------- accès distant (VPN) */
+/**
+ * Détecte Tailscale/WireGuard : commande disponible, adresse de tailnet, nom DNS.
+ * Sert à guider l'utilisateur sans exposer l'application sur Internet.
+ */
+async function tailscaleState() {
+  const find = (cmd) => {
+    for (const p of [`/Applications/Tailscale.app/Contents/MacOS/Tailscale`, '/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale', '/usr/bin/tailscale']) {
+      if (existsSync(p)) return p;
+    }
+    try {
+      return execFileSync('/usr/bin/which', ['tailscale'], { encoding: 'utf8' }).trim() || null;
+    } catch { return null; }
+  };
+  const bin = find('tailscale');
+  if (!bin) return { installed: false, running: false };
+
+  const run = (args) => {
+    try { return execFileSync(bin, args, { encoding: 'utf8', timeout: 2500 }).trim(); } catch { return ''; }
+  };
+  const status = run(['status', '--json']);
+  if (!status) return { installed: true, running: false, cli: bin };
+
+  let j = {};
+  try { j = JSON.parse(status); } catch { return { installed: true, running: true, cli: bin }; }
+  const ips = (j.Self?.TailscaleIPs || []).filter((a) => !a.includes(':'));
+  const dnsName = String(j.Self?.DNSName || '').replace(/\.$/, '');
+  return {
+    installed: true,
+    running: Boolean(j.BackendState && j.BackendState !== 'NoState'),
+    backend: j.BackendState || null,
+    cli: bin,
+    ip: ips[0] || null,
+    dnsName: dnsName || null,
+    url: ips[0] ? `http${TLS_CERT ? 's' : ''}://${ips[0]}${PORT === (TLS_CERT ? 443 : 80) ? '' : ':' + PORT}` : null,
+    urlDns: dnsName ? `http${TLS_CERT ? 's' : ''}://${dnsName}${PORT === (TLS_CERT ? 443 : 80) ? '' : ':' + PORT}` : null,
+    // « Peer » est un objet indexé par clé (pas un tableau).
+    peers: j.Peer && typeof j.Peer === 'object'
+      ? Object.values(j.Peer).filter((p) => p && p.Online).length
+      : 0,
+  };
+}
+
 /* --- outils de déploiement réseau -------------------------------------- */
 route('GET', '/api/net/info', async ({ req }) => {
+  const remote = await tailscaleState();
   const nets = networkInterfaces();
   const addresses = [];
   for (const [name, list] of Object.entries(nets)) {
@@ -862,6 +907,7 @@ route('GET', '/api/net/info', async ({ req }) => {
       cpus: cpus().length,
     },
     addresses,
+    remote,
     urls: [
       ...(isMac ? [`${scheme}://${bonjour}${PORT === (TLS_CERT ? 443 : 80) ? '' : ':' + PORT}`] : []),
       ...addresses.map((a) => `${scheme}://${a.address}${PORT === (TLS_CERT ? 443 : 80) ? '' : ':' + PORT}`),
@@ -873,12 +919,18 @@ route('GET', '/api/net/info', async ({ req }) => {
       port80: `# Pour ouvrir sans « :8787 » dans l'URL (ports 80/443 réservés sur macOS) :\nsudo launchctl config system\n# ou plus simple : garde le port 8787, ou ajoute un reverse-proxy Caddy`,
       stayAwake: `# Empêche la mise en veille (l'IA doit rester joignable)\nsudo pmset -a sleep 0 disksleep 0\n# revenir en arrière : sudo pmset -a sleep 10 disksleep 10`,
       ollamaMemory: `# Mémoire unifiée : un 7B en Q4 tient dans ~8 Go.\n# Première génération plus lente (chargement du modèle).\nOLLAMA_KEEP_ALIVE=30m ollama serve   # garde le modèle en RAM`,
+      tailscaleInstall: `# Option recommandée : Tailscale (gratuit, aucun port ouvert sur la box)\nbrew install --cask tailscale   # ou l'app Mac App Store\nopen -a Tailscale              # connecte-toi avec le même compte que tes autres appareils\n# puis, sur chaque appareil, ouvre l'URL http://<nom>.<tailnet>.ts.net:${PORT}`,
+      tailscaleShare: `# Partager avec quelqu'un qui n'est pas sur ton tailnet (invitation ponctuelle) :\ntailscale funnel --bg ${PORT}   # ⚠ expose publiquement, HTTPS obligatoire, à réserver à un partage temporaire\ntailscale funnel --bg off       # pour couper`,
+      cloudflared: `# Alternative : tunnel Cloudflare (pas de VPN à installer chez les invités)\nbrew install cloudflared\ncloudflared tunnel login\ncloudflared tunnel create mon-ia\ncloudflared tunnel route dns mon-ia ia.mondomaine.fr\ncloudflared tunnel run --url http://localhost:${PORT} mon-ia`,
     } : {
       ollamaLan: `OLLAMA_HOST=0.0.0.0:11434 ollama serve`,
       firewall: `sudo ufw allow from 192.168.0.0/16 to any port ${PORT} proto tcp`,
       port80: `# Pour ouvrir sans « :${PORT} » : reverse-proxy Caddy ou nginx`,
       stayAwake: `# Empêche la veille : systemd-inhibit ou réglages d'alimentation`,
       ollamaMemory: `OLLAMA_KEEP_ALIVE=30m ollama serve`,
+      tailscaleInstall: `curl -fsSL https://tailscale.com/install.sh | sh\nsudo tailscale up`,
+      tailscaleShare: `tailscale funnel --bg ${PORT}   # ⚠ expose publiquement\ntailscale funnel --bg off`,
+      cloudflared: `# Tunnel Cloudflare\ncloudflared tunnel run --url http://localhost:${PORT} mon-ia`,
     },
     firewall: {
       linux: `sudo ufw allow from 192.168.0.0/16 to any port ${PORT} proto tcp`,
