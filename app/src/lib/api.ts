@@ -227,8 +227,12 @@ export type SessionRow = {
 export type NetInfo = {
   host: string; port: number; https: boolean; lanOnly: boolean;
   ollamaUrl: string; dataDir: string; node: string; platform: string;
+  system: { hostname: string; bonjour: string; mac: boolean; release: string; memoryGb: number; cpus: number };
   addresses: { iface: string; address: string }[];
   urls: string[];
+  commands: {
+    ollamaLan: string; firewall: string; port80: string; stayAwake: string; ollamaMemory: string;
+  };
   firewall: { linux: string; macos: string; windows: string };
   certCmd: string;
 };

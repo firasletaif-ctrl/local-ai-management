@@ -131,6 +131,16 @@ async function main() {
   // 3. CORS
   const cors = await fetch(`${BASE}/api/health`, { headers: { Origin: 'https://exemple-malveillant.tld' } });
   check('pas de CORS pour une origine externe', !cors.headers.get('access-control-allow-origin'));
+
+  const { hostname: osHost } = await import('node:os');
+  const otherLocal = await fetch(`${BASE}/api/health`, { headers: { Origin: 'http://autre-machine.local:8787' } });
+  const externalLocal = otherLocal.headers.get('access-control-allow-origin');
+  check('CORS refuse un .local qui n’est pas cette machine', !externalLocal || externalLocal.includes(osHost().split('.')[0]),
+    externalLocal ? `autorisé : ${externalLocal}` : 'refusé');
+
+  const ownLocal = await fetch(`${BASE}/api/health`, { headers: { Origin: `http://${osHost().replace(/\.local$/i, '')}.local:${new URL(BASE).port}` } });
+  check('CORS accepte le nom Bonjour de cette machine', Boolean(ownLocal.headers.get('access-control-allow-origin')),
+    ownLocal.headers.get('access-control-allow-origin') || 'refusé');
   const headers = await fetch(`${BASE}/api/health`);
   check('en-têtes de durcissement', headers.headers.get('x-content-type-options') === 'nosniff'
     && headers.headers.get('x-frame-options') === 'SAMEORIGIN');

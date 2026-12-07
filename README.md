@@ -32,6 +32,10 @@ C'est exactement ce que fait ce dépôt. Détails et alternatives : **[PROPOSITI
 **Deux PC ?** Ollama sur la machine GPU, interface depuis l'autre poste du réseau :
 suis **[SERVEUR.md](SERVEUR.md)** (comptes, HTTPS, pare-feu, systemd, Tailscale, dépannage).
 
+**Mac comme hôte ?** Section [0. macOS](SERVEUR.md#0-macos-le-gros-pc-est-un-mac) : Ollama est une
+app gérée par launchd, l'accès passe par le nom Bonjour `<nom>.local`, la veille doit être désactivée
+et la mémoire unifiée dicte le choix du modèle. Diagnostic automatique : `npm run check:mac`.
+
 | Solution | Pour qui | Effort |
 |---|---|---|
 | **A. Passerelle Node + React** (livrée ici) | Comprendre et maîtriser chaque couche | 0 (déjà là) |
@@ -112,14 +116,23 @@ sudo systemctl edit ollama
 #   [Service]
 #   Environment="OLLAMA_HOST=0.0.0.0:11434"
 sudo systemctl restart ollama
+
+# macOS (application) — puis QUITTER et RELANCER l'app Ollama
+launchctl setenv OLLAMA_HOST 0.0.0.0:11434
+# macOS (homebrew)
+OLLAMA_HOST=0.0.0.0:11434 brew services start ollama
 ```
+
+Sur un Mac, l'URL côté client est `http://<nom-du-mac>.local:8787` (nom Bonjour, stable),
+et `npm run check:mac` vérifie écoute réseau, pare-feu, veille, certificat et mémoire.
 
 Puis, depuis l'autre PC : `http://IP_DU_SERVEUR:8787`.
 
 - **Comptes multiples** : chaque personne a un compte (rôles admin/utilisateur), des quotas
   d'appels et de caractères par jour, et ses sessions révocables.
 - **HTTPS** : `node scripts/gen-cert.mjs <ip>` génère un certificat auto-signé couvrant l'IP du LAN.
-- **Démarrage auto** : `sudo node scripts/install-service.mjs` (systemd) ; launchd/Windows dans SERVEUR.md.
+- **Démarrage auto** : `sudo node scripts/install-service.mjs` (systemd) ou `node scripts/install-service.mjs`
+  (LaunchAgent macOS) ; Windows dans SERVEUR.md.
 - **Diagnostic intégré** : onglet « Réseau & déploiement » avec test de joignabilité du moteur.
 
 ⚠ Ollama n'a pas d'authentification : ne l'expose jamais sur Internet, limite le port au LAN et
@@ -187,6 +200,7 @@ Copie `app/.env.example` en `app/.env.local` :
 | `LAN_ONLY` | `1` | CORS et cookies limités aux adresses privées |
 | `SESSION_DAYS` | `14` | durée d'une session |
 | `TRUST_PROXY` | `0` | `1` derrière un reverse-proxy (lit `X-Forwarded-For`) |
+| `INCLUDE_MDNS` | `1` | accepte les origines `nom.local` (Bonjour, macOS) |
 | `PORT` | `8787` | port de la passerelle |
 | `APP_TOKEN` | généré en base | jeton exigé sur `/api/*` |
 | `ALLOWED_ORIGINS` | localhost | origines autorisées par CORS |

@@ -15,7 +15,8 @@
     "preview": "vite preview",
     "token": "node scripts/token.mjs",
     "lint": "oxlint src server.mjs",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "check:mac": "node scripts/check-mac.mjs"
   },
   "dependencies": {
     "react": "^19.3.1",

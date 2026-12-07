@@ -1,5 +1,14 @@
 # Déploiement deux PC — Ollama sur le gros PC, interface depuis l'autre
 
+> **Hôte macOS ?** Commence par la [section macOS](#0-macos-le-gros-pc-est-un-mac) ci-dessous :
+> elle remplace les étapes 1, 3, 4 et 6 pour un Mac. Le reste (principe, montages, Tailscale, dépannage)
+> s'applique tel quel.
+>
+> ```bash
+> npm run check:mac     # diagnostic : Ollama sur le LAN, Bonjour, pare-feu, veille, mémoire
+> ```
+
+
 Objectif : les modèles tournent sur la machine puissante (celle qui a le GPU), et tu utilises
 l'interface depuis un portable ou un autre poste du réseau, **sans jamais exposer quoi que ce soit sur Internet**.
 
@@ -21,6 +30,162 @@ Deux montages possibles. **Choisis le A** sauf raison particulière.
 |---|---|---|---|
 | **A** | Sur le PC serveur | un seul point d'entrée, HTTPS simple, un seul `data/lia.db` | le serveur doit être allumé (normal) |
 | **B** | Sur le PC client | la console ne consomme rien sur le serveur | deux endroits à maintenir, Ollama doit être exposé au LAN |
+
+
+---
+
+## 0. macOS : le gros PC est un Mac
+
+Cinq différences par rapport à Linux, et elles comptent toutes.
+
+### 0.1 Ollama est une **app**, pas un service
+
+Tu l'as installée depuis `ollama.com/download`. Elle n'écoute que sur `127.0.0.1`, et **les variables
+d'environnement de ton Terminal ne la concernent pas** : c'est launchd qui la lance.
+
+```bash
+# ouvrir Ollama au réseau local (agit sur l'environnement des apps lancées ensuite)
+launchctl setenv OLLAMA_HOST 0.0.0.0:11434
+
+# puis QUITTE Ollama (icône 🦙 dans la barre des menus → Quit) et RELANCE-le
+curl http://$(hostname -s).local:11434/api/tags
+```
+
+`launchctl setenv` ne survit pas au redémarrage. Pour le rendre permanent, crée un LaunchAgent
+(collé depuis l'onglet « Réseau & déploiement » de l'interface) :
+
+```bash
+cat > ~/Library/LaunchAgents/fr.ollama.lan.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>fr.ollama.lan</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/sh</string><string>-c</string>
+    <string>launchctl setenv OLLAMA_HOST 0.0.0.0:11434</string></array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+PLIST
+launchctl load ~/Library/LaunchAgents/fr.ollama.lan.plist
+```
+
+Si tu préfères la version en ligne de commande (sans app, via Homebrew) :
+
+```bash
+brew install ollama
+OLLAMA_HOST=0.0.0.0:11434 OLLAMA_KEEP_ALIVE=30m brew services start ollama
+```
+
+### 0.2 Utilise le nom Bonjour, pas l'IP
+
+Un Mac s'annonce déjà sur le réseau :
+
+```bash
+scutil --get LocalHostName      # ex. mac-studio
+# → http://mac-studio.local:8787 depuis l'autre PC
+```
+
+C'est stable (l'IP d'une box change), lisible, et l'interface l'affiche automatiquement en premier.
+Le PC client doit simplement savoir résoudre `.local` : c'est natif sur macOS et iOS, fourni par
+Bonjour sur Windows (souvent installé avec iTunes) et par `avahi-daemon` sur Linux.
+
+Si `.local` ne se résout pas (routeur qui bloque le multicast), réserve l'IP du Mac dans la box :
+
+```bash
+ipconfig getifaddr en0      # Wi-Fi
+ipconfig getifaddr en1      # Ethernet / adaptateur
+```
+
+### 0.3 Le pare-feu autorise des **applications**, pas des ports
+
+Réglages Système → Réseau → Pare-feu → Options. Autorise « node » en entrant. En ligne de commande :
+
+```bash
+sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "$(which node)"
+sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp "$(which node)"
+```
+
+⚠ Après une mise à jour de Node, le binaire change : macOS redemande l'autorisation. C'est normal.
+
+### 0.4 La veille coupe tout
+
+Un Mac qui dort ne répond pas. Sur un Mac mini/Studio de salon :
+
+```bash
+sudo pmset -a sleep 0 disksleep 0
+# revenir en arrière : sudo pmset -a sleep 10 disksleep 10
+```
+
+Sur un MacBook : reste branché, et Réglages → Batterie → active « Réveil pour accès réseau ».
+Ponctuellement, `caffeinate -s` empêche la veille tant que la commande tourne.
+
+### 0.5 Mémoire unifiée : la vraie contrainte
+
+Sur Apple Silicon, GPU et CPU partagent la RAM. C'est efficace, mais une fois dépassée, macOS échange
+sur le SSD et tout s'effondre.
+
+| Mémoire unifiée | Modèle raisonnable | Remarque |
+|---|---|---|
+| 8 Go | `llama3.2:3b` (Q4) | ~2 Go de modèle, garde de la marge pour le système |
+| 16 Go | `qwen2.5:7b` (Q4) | le bon compromis français + code |
+| 24–32 Go | `qwen2.5:14b` (Q4) | nettement meilleur, ~2× plus lent |
+| 48 Go+ | `qwen2.5:32b` (Q4) | réservé aux Mac Studio / M* Pro-Max |
+
+```bash
+ollama ps        # ce qui tourne, et la répartition GPU/CPU
+```
+
+Si tu vois `100% CPU`, le modèle ne tient pas dans la mémoire graphique disponible : il faut descendre
+d'un cran. `OLLAMA_KEEP_ALIVE=30m` évite de recharger le modèle entre deux questions.
+
+### 0.6 Démarrage automatique sur Mac
+
+```bash
+node scripts/install-service.mjs
+```
+
+Crée `~/Library/LaunchAgents/fr.localai.console.plist` : l'application démarre à l'ouverture de
+session, redémarre si elle tombe, et lit `.env.local`.
+
+```bash
+launchctl list | grep localai
+tail -f /tmp/local-ai.log
+```
+
+> **Mac dédié (vrai serveur)** : un LaunchAgent ne démarre qu'après ouverture de session.
+> Pour un Mac qui tourne écran éteint sans session, utilise un **LaunchDaemon** dans
+> `/Library/LaunchDaemons/` (propriétaire `root:wheel`, permissions `644`) avec `RunAtLoad` et `KeepAlive`,
+> et active la connexion automatique de l'utilisateur. Dans ce cas, place l'app dans
+> `/usr/local/local-ai` et la base dans `/usr/local/local-ai/data`.
+
+### 0.7 HTTPS sur Mac
+
+```bash
+node scripts/gen-cert.mjs        # couvre <nom>.local + l'IP + localhost
+# .env.local : TLS_CERT=.../tls/cert.pem  TLS_KEY=.../tls/key.pem
+npm start
+```
+
+Faire confiance au certificat sur ce Mac (une fois) :
+
+```bash
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain app/tls/cert.pem
+# retrait : sudo security remove-trusted-cert -d app/tls/cert.pem
+```
+
+Sur les autres PC, importe le même `cert.pem` (Trousseau sur macOS, `certutil` sur Windows,
+`update-ca-certificates` sur Linux). Le port 443 étant réservé sur macOS, garde `8787` dans l'URL,
+ou place Caddy devant l'application (voir section 8).
+
+### 0.8 Vérifier que tout est bon
+
+```bash
+npm run check:mac
+```
+
+Le script vérifie : Ollama en écoute au-delà de la boucle locale, résolution du nom `.local`,
+réponse sur `/api/tags`, présence d'un certificat valide, veille système, mémoire disponible et
+adéquation des modèles installés à la mémoire unifiée.
 
 ---
 
@@ -72,9 +237,11 @@ curl http://127.0.0.1:11434/api/tags      # doit répondre
 
 ### macOS (app Ollama)
 
+Résumé — détail complet en [section 0.1](#01-ollama-est-une-app-pas-un-service) :
+
 ```bash
 launchctl setenv OLLAMA_HOST 0.0.0.0:11434
-# puis quitte et relance l'application Ollama
+# puis quitte l'app Ollama (barre des menus) et relance-la
 ```
 
 ### Windows
@@ -228,24 +395,7 @@ sudo systemctl restart local-ai
 ### macOS (launchd)
 
 ```bash
-mkdir -p ~/Library/LaunchAgents
-cat > ~/Library/LaunchAgents/fr.localai.plist <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>fr.localai</string>
-  <key>ProgramArguments</key>
-  <array><string>/usr/local/bin/node</string><string>/Users/TON_USER/local-ai-management/app/server.mjs</string></array>
-  <key>WorkingDirectory</key><string>/Users/TON_USER/local-ai-management/app</string>
-  <key>EnvironmentVariables</key>
-  <dict><key>NODE_ENV</key><string>production</string></dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>/tmp/local-ai.log</string>
-  <key>StandardErrorPath</key><string>/tmp/local-ai.err.log</string>
-</dict></plist>
-PLIST
-launchctl load ~/Library/LaunchAgents/fr.localai.plist
+node scripts/install-service.mjs     # génère et charge le LaunchAgent
 ```
 
 ### Windows

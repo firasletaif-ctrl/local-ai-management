@@ -14,7 +14,8 @@ import https from 'node:https';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID, timingSafeEqual, scryptSync } from 'node:crypto';
 import { mkdirSync, existsSync, readFileSync } from 'node:fs';
-import { networkInterfaces } from 'node:os';
+import { networkInterfaces, hostname, platform, release, totalmem, cpus } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { dirname, join, normalize, resolve, sep, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -43,6 +44,8 @@ const TLS_KEY = process.env.TLS_KEY || '';
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 const SESSION_DAYS = Number(process.env.SESSION_DAYS || 14);
 const LAN_ONLY = process.env.LAN_ONLY !== '0';
+// Accepte les origines en « nom.local » (Bonjour/mDNS, très courant sur un LAN macOS).
+const INCLUDE_MDNS = process.env.INCLUDE_MDNS !== '0';
 const AUDIT = process.env.AUDIT !== '0';
 // Masquage par défaut, appliqué AVANT l'envoi du prompt au modèle.
 const MASK_DEFAULT = [
@@ -844,11 +847,39 @@ route('GET', '/api/net/info', async ({ req }) => {
       if (n.family === 'IPv4' && !n.internal) addresses.push({ iface: name, address: n.address });
     }
   }
+  // Sur macOS, le nom Bonjour « machine.local » évite de dépendre d'une IP DHCP.
+  const rawHost = hostname().replace(/\.local$/i, '');
+  const bonjour = `${rawHost}.local`;
+  const isMac = platform() === 'darwin';
+  const scheme = TLS_CERT ? 'https' : 'http';
+
   return {
     host: HOST, port: PORT, https: Boolean(TLS_CERT), lanOnly: LAN_ONLY,
-    ollamaUrl: OLLAMA_URL, dataDir: DATA_DIR, node: process.version, platform: `${process.platform} ${process.arch}`,
+    ollamaUrl: OLLAMA_URL, dataDir: DATA_DIR, node: process.version, platform: `${platform()} ${process.arch}`,
+    system: {
+      hostname: rawHost, bonjour, mac: isMac, release: release(),
+      memoryGb: Math.round((totalmem() / 1024 ** 3) * 10) / 10,
+      cpus: cpus().length,
+    },
     addresses,
-    urls: addresses.map((a) => `http${TLS_CERT ? 's' : ''}://${a.address}:${PORT}`),
+    urls: [
+      ...(isMac ? [`${scheme}://${bonjour}${PORT === (TLS_CERT ? 443 : 80) ? '' : ':' + PORT}`] : []),
+      ...addresses.map((a) => `${scheme}://${a.address}${PORT === (TLS_CERT ? 443 : 80) ? '' : ':' + PORT}`),
+    ],
+    // Commandes shell prêtes à copier, adaptées à l'OS de l'hôte.
+    commands: isMac ? {
+      ollamaLan: `launchctl setenv OLLAMA_HOST 0.0.0.0:11434\n# puis quitte et relance l'app Ollama (barre des menus)\ncurl http://${bonjour}:11434/api/tags`,
+      firewall: `# Réglages Système → Réseau → Pare-feu → Options → Autoriser « node » entrant\n# (ou : sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add $(which node))\nsudo /usr/libexec/ApplicationFirewall/socketfilterfw --add $(which node)\nsudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp $(which node)`,
+      port80: `# Pour ouvrir sans « :8787 » dans l'URL (ports 80/443 réservés sur macOS) :\nsudo launchctl config system\n# ou plus simple : garde le port 8787, ou ajoute un reverse-proxy Caddy`,
+      stayAwake: `# Empêche la mise en veille (l'IA doit rester joignable)\nsudo pmset -a sleep 0 disksleep 0\n# revenir en arrière : sudo pmset -a sleep 10 disksleep 10`,
+      ollamaMemory: `# Mémoire unifiée : un 7B en Q4 tient dans ~8 Go.\n# Première génération plus lente (chargement du modèle).\nOLLAMA_KEEP_ALIVE=30m ollama serve   # garde le modèle en RAM`,
+    } : {
+      ollamaLan: `OLLAMA_HOST=0.0.0.0:11434 ollama serve`,
+      firewall: `sudo ufw allow from 192.168.0.0/16 to any port ${PORT} proto tcp`,
+      port80: `# Pour ouvrir sans « :${PORT} » : reverse-proxy Caddy ou nginx`,
+      stayAwake: `# Empêche la veille : systemd-inhibit ou réglages d'alimentation`,
+      ollamaMemory: `OLLAMA_KEEP_ALIVE=30m ollama serve`,
+    },
     firewall: {
       linux: `sudo ufw allow from 192.168.0.0/16 to any port ${PORT} proto tcp`,
       macos: `# Réglages Système → Réseau → Pare-feu → Autoriser node`,
@@ -997,6 +1028,20 @@ function isPrivateAddress(ip) {
   return false;
 }
 
+/** Noms d'hôte sous lesquels cette machine est connue sur le LAN (.local inclus). */
+function localHostnames() {
+  const names = new Set([hostname().toLowerCase()]);
+  names.add(`${hostname().toLowerCase()}.local`);
+  if (platform() === 'darwin') {
+    try {
+      const lhn = execFileSync('scutil', ['--get', 'LocalHostName'], { encoding: 'utf8' }).trim();
+      if (lhn) { names.add(lhn.toLowerCase()); names.add(`${lhn.toLowerCase()}.local`); }
+    } catch { /* scutil indisponible */ }
+  }
+  return names;
+}
+const LOCAL_NAMES = localHostnames();
+
 const wildcardMatch = (pattern, value) =>
   new RegExp('^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^.]+') + '$').test(value);
 
@@ -1012,6 +1057,8 @@ const handler = async (req, res) => {
       try {
         const host = new URL(origin).hostname;
         if (isPrivateAddress(host)) allowedOrigin = origin;
+        // Nom Bonjour de CETTE machine uniquement (pas n'importe quel « *.local »).
+        else if (INCLUDE_MDNS && LOCAL_NAMES.has(host.toLowerCase())) allowedOrigin = origin;
         // Origines explicites acceptant les sous-domaines (ex. https://*.e2b.app pour un aperçu hébergé)
         else if (ALLOWED_ORIGINS.some((pat) => pat.includes('*') && wildcardMatch(pat, origin))) allowedOrigin = origin;
       } catch { /* origine invalide */ }
@@ -1096,9 +1143,26 @@ const server = TLS_CERT && TLS_KEY
   ? https.createServer({ cert: readFileSync(TLS_CERT), key: readFileSync(TLS_KEY) }, handler)
   : http.createServer(handler);
 
+server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') {
+    console.error(`\n  ❌ Le port ${PORT} est déjà utilisé.`);
+    console.error(`     Vérifie : lsof -nP -iTCP:${PORT} -sTCP:LISTEN     (macOS/Linux)`);
+    console.error(`     Ou change de port : PORT=8788 npm start\n`);
+  } else if (e.code === 'EACCES') {
+    console.error(`\n  ❌ Port ${PORT} non autorisé (ports < 1024 réservés, surtout sur macOS).`);
+    console.error(`     Utilise PORT=8787 ou un reverse-proxy.\n`);
+  } else {
+    console.error(`\n  ❌ Impossible d'écouter sur ${HOST}:${PORT} — ${e.message}\n`);
+  }
+  process.exit(1);
+});
+
 server.listen(PORT, HOST, () => {
   const scheme = TLS_CERT ? 'https' : 'http';
-  const shown = HOST === '0.0.0.0' ? '<ip-du-serveur>' : HOST;
+  const isMacHost = platform() === 'darwin';
+  const shown = HOST === '0.0.0.0'
+    ? (isMacHost ? `${hostname().replace(/\.local$/i, '')}.local` : '<ip-du-serveur>')
+    : HOST;
   console.log(`\n  🧠 Local AI Management`);
   console.log(`     Interface : ${scheme}://${shown}:${PORT}`);
   console.log(`     Ollama    : ${OLLAMA_URL}`);
@@ -1108,7 +1172,9 @@ server.listen(PORT, HOST, () => {
   console.log(`     Jeton API : ${TOKEN ? (APP_TOKEN ? 'défini via APP_TOKEN' : 'généré en base (npm run token)') : 'désactivé'}`);
   console.log(`     Audit     : ${AUDIT ? 'activé' : 'désactivé'} · Masquage : ${MASKS.length} règle(s)`);
   if (HOST === '0.0.0.0') {
+    const bonjour = `${hostname().replace(/\.local$/i, '')}.local`;
     console.log(`\n  ⚠  Écoute sur toutes les interfaces. Depuis un autre PC du réseau :`);
+    if (platform() === 'darwin') console.log(`     ${scheme}://${bonjour}:${PORT}   (nom Bonjour, stable)`);
     console.log(`     ${scheme}://<ip-locale-de-ce-pc>:${PORT}`);
     console.log(`     Vérifie que le compte admin est créé et que le pare-feu n'ouvre que le LAN.\n`);
   } else {

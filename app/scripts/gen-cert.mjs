@@ -9,7 +9,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { networkInterfaces } from 'node:os';
+import { networkInterfaces, hostname, platform } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,9 +22,12 @@ const netAddrs = Object.values(networkInterfaces()).flat()
 
 const ips = process.argv.slice(2).filter((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a));
 if (!ips.length) ips.push(...netAddrs);
+const isMac = platform() === 'darwin';
+// Sur macOS, le nom Bonjour (machine.local) est le meilleur identifiant : il ne change pas.
+const bonjour = hostname().replace(/\.local$/i, '');
 const host = (process.argv[2] && !/^\d+\.\d+\.\d+\.\d+$/.test(process.argv[2]))
   ? process.argv[2]
-  : (process.env.HOSTNAME || 'local-ai');
+  : (isMac ? `${bonjour}.local` : (process.env.HOSTNAME || 'local-ai'));
 
 mkdirSync(DIR, { recursive: true });
 const key = join(DIR, 'key.pem');
@@ -35,7 +38,14 @@ if (existsSync(key) && existsSync(cert)) {
   process.exit(0);
 }
 
-const altNames = ['DNS:localhost', `DNS:${host}`, 'IP:127.0.0.1', ...ips.map((ip) => `IP:${ip}`)].join(',');
+const altNames = [
+  'DNS:localhost',
+  `DNS:${host}`,
+  ...(isMac && host !== `${bonjour}.local` ? [`DNS:${bonjour}.local`] : []),
+  `DNS:${bonjour}.local`,
+  'IP:127.0.0.1',
+  ...ips.map((ip) => `IP:${ip}`),
+].filter((v, i, a) => a.indexOf(v) === i).join(',');
 const config = join(DIR, 'openssl.cnf');
 writeFileSync(config, `[req]
 distinguished_name = dn
@@ -68,5 +78,13 @@ console.log('\n  Ajoute ces deux lignes à app/.env.local :');
 console.log(`    TLS_CERT=${cert}`);
 console.log(`    TLS_KEY=${key}`);
 console.log('\n  Puis relance : npm start');
-console.log('  Depuis un autre PC : https://' + (ips[0] || '<ip-du-serveur>') + ':8787');
+if (isMac) {
+  console.log(`  Depuis un autre PC : https://${bonjour}.local:8787  (ou https://${ips[0] || '<ip>'} :8787)`);
+  console.log('\n  Faire confiance au certificat sur ce Mac (une seule fois) :');
+  console.log(`    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ${cert}`);
+  console.log(`  Le retirer plus tard :`);
+  console.log(`    sudo security remove-trusted-cert -d ${cert}`);
+} else {
+  console.log('  Depuis un autre PC : https://' + (ips[0] || '<ip-du-serveur>') + ':8787');
+}
 console.log('  (le navigateur avertit une fois : certificat auto-signé — normal en LAN)\n');
